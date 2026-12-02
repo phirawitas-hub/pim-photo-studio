@@ -107,3 +107,50 @@ body[data-page=settings] main,body[data-page=imports] main{max-width:1100px}
 .detail-conflict-banner b{display:block;color:#a85900}
 .detail-conflict-banner small{display:block;color:var(--muted);font-size:12px}
 :root[data-theme=dark] .detail-conflict-banner b{color:#ffc270}
+
+/* Studio background removal & white backdrop controls */
+.studio-mode-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:18px;padding:12px 16px;border:1px solid var(--line);border-radius:15px;background:var(--fill)}
+.studio-mode-info{display:flex;align-items:center;gap:10px;min-width:0}
+.studio-mode-info .icon{width:20px;height:20px;color:var(--accent)}
+.studio-mode-info b{display:block;font-size:14px}
+.studio-mode-info small{display:block;font-size:12px;color:var(--muted)}
+.studio-mode-segment{display:flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:11px;background:var(--surface);border:1px solid var(--line)}
+.studio-mode-segment button{border:0;background:transparent;min-height:36px;padding:6px 12px;font-size:13px;border-radius:8px;color:var(--muted)}
+.studio-mode-segment button[aria-pressed=true]{background:var(--accent);color:#fff}
+:root[data-theme=dark] .studio-mode-segment button[aria-pressed=true]{color:#0d1a28}
+.photo-tile .studio-edit-photo{position:absolute;top:3px;left:3px;padding:0;border:0;border-radius:50%;width:24px;height:24px;min-height:24px;min-width:24px;background:#19283db8;color:#fff;display:grid;place-items:center;z-index:2}
+.photo-tile .studio-edit-photo:hover:not(:disabled){background:var(--accent);color:#fff}
+.photo-tile .studio-edit-photo .icon{width:13px;height:13px}
+dialog.studio-editor-modal{width:min(760px,calc(100vw - 24px));max-width:none;max-height:94dvh}
+.studio-editor{display:grid;gap:16px}
+.studio-stage{position:relative;display:grid;place-items:center;height:clamp(240px,46dvh,460px);padding:16px;background:#fff;border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.studio-stage.checkerboard{background-color:#f2f4f8;background-image:repeating-conic-gradient(#d8dee6 0% 25%,#ffffff 0% 50%);background-size:20px 20px}
+.studio-stage>img{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain}
+.studio-compare{position:absolute;top:12px;right:12px;z-index:3;min-height:34px;padding:5px 12px;border-radius:999px;background:#19283dd8;color:#fff;border:1px solid #ffffff30;font-size:12px}
+.studio-compare:hover:not(:disabled){background:#19283d;color:#fff}
+.studio-compare.active{background:var(--accent);border-color:transparent}
+.studio-progress{position:absolute;inset:0;z-index:4;display:grid;place-content:center;justify-items:center;gap:10px;padding:24px;background:color-mix(in srgb,var(--surface) 88%,transparent);backdrop-filter:blur(6px);text-align:center}
+.studio-progress[hidden]{display:none!important}
+.studio-progress-text{display:grid;gap:3px}
+.studio-progress-text b{font-size:14px}
+.studio-progress-text small{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.studio-progress progress{width:min(240px,68vw);height:8px;border-radius:999px}
+.studio-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.studio-modes button{min-height:44px;padding:8px 10px;font-size:13px;border-radius:11px;border:1px solid var(--line);background:var(--fill);color:var(--ink)}
+.studio-modes button.active{background:var(--tint);border-color:var(--accent);color:var(--accent)}
+.studio-options,.studio-pref-checks{display:flex;flex-wrap:wrap;gap:12px 18px;align-items:center}
+.studio-options[hidden]{display:none!important}
+.studio-toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;min-height:36px}
+.studio-toggle[hidden]{display:none!important}
+.studio-toggle input{width:18px;height:18px;min-height:18px;margin:0;accent-color:var(--accent)}
+.studio-batch-choices{display:grid;gap:10px;margin-top:12px}
+.studio-batch-btn{display:grid;justify-items:start;text-align:left;gap:3px;padding:13px 16px;border-radius:14px}
+.studio-batch-btn small{font-size:12px;font-weight:400;opacity:.82}
+@media(max-width:600px){
+ .studio-mode-bar{padding:12px}
+ .studio-mode-segment{width:100%}
+ .studio-mode-segment button{flex:1 1 auto;padding-inline:8px;font-size:12px}
+ dialog.studio-editor-modal{width:100%!important;max-height:94dvh!important}
+ .studio-modes{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .studio-stage{height:clamp(210px,38dvh,340px)}
+}

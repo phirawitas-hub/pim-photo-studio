@@ -33,6 +33,34 @@ export async function appendPhotos(productId,angle,assets,photographer){
  });
 }
 
+// Replace an existing draft photo slot atomically with a processed studio asset.
+export async function replacePhoto(productId,angle,oldPhotoId,newAsset,photographer){
+ const db=await ready;
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(['products','assets'],'readwrite');
+  const products=tx.objectStore('products'),read=products.get(productId);
+  let updated,failure;
+  read.onsuccess=()=>{
+   const job=read.result;
+   const photos=job?.photos?.[angle]||[];
+   const idx=photos.findIndex(entry=>entry.id===oldPhotoId);
+   if(!job||job.closed||idx<0){
+    failure=Error(!job||job.closed?'งานนี้ถูกปิดหรือลบแล้ว':'ไม่พบรูปเดิมในมุมนี้');
+    tx.abort();return;
+   }
+   const replacement={id:newAsset.id,name:newAsset.name||newAsset.blob.name||'photo.jpg',size:newAsset.blob.size};
+   const nextList=[...photos];
+   nextList[idx]=replacement;
+   updated={...job,photos:{...job.photos,[angle]:nextList},fields:{...job.fields,photographer},
+    updatedAt:new Date().toISOString(),dirty:true,pendingRevision:null};
+   tx.objectStore('assets').add(newAsset);
+   products.put(updated);
+  };
+  tx.oncomplete=()=>resolve(updated);
+  tx.onabort=()=>reject(failure||tx.error||Error('บันทึกรูปสตูดิโอไม่สำเร็จ'));
+ });
+}
+
 export async function setAngleWaiver(productId,angle,waived){
  const db=await ready;
  return new Promise((resolve,reject)=>{

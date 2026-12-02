@@ -24,6 +24,8 @@ jobs:
       - name: Validate
         run: |
           node --check app.mjs
+          node --check studio-backdrop.mjs
+          node --check studio-editor.mjs
           node --check google.mjs
           node --check bridge.mjs
           node --check transfer.mjs

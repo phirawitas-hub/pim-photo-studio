@@ -30,8 +30,44 @@ export async function connect(c,usePopup=false){configure(c);online=false;snapsh
 export async function syncData(batchId,report=()=>{}){let offset=0;do{const r=await rpc('syncData',{batchId,offset});offset=r.next;report(r.next??r.total,r.total);}while(offset!==null);}
 export async function checkConnection(){return title;}
 export async function readTable(name){return rpc('read',{name});}
-async function base64(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('อ่านไฟล์ไม่สำเร็จ'));reader.readAsDataURL(blob);});}
-async function upload(blob,p){return rpc('upload',{...p,mime:blob.type||'application/octet-stream',base64:await base64(blob)});}
+const encodedCache=typeof WeakMap==='function'?new WeakMap():null;
+function canPreEncode(blob){
+ if(!blob||typeof blob!=='object')return false;
+ if(typeof FileReader==='function'&&typeof Blob==='function'&&blob instanceof Blob)return true;
+ return typeof blob.arrayBuffer==='function';
+}
+function base64(blob){
+ if(encodedCache&&blob&&typeof blob==='object'&&encodedCache.has(blob))return encodedCache.get(blob);
+ const promise=(async()=>{
+  if(typeof FileReader==='function'&&(typeof Blob!=='function'||blob instanceof Blob)){
+   return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>{const res=String(reader.result||''),i=res.indexOf(',');resolve(i>=0?res.slice(i+1):'');};
+    reader.onerror=()=>reject(Error('อ่านไฟล์ไม่สำเร็จ'));
+    reader.readAsDataURL(blob);
+   });
+  }
+  if(typeof blob?.arrayBuffer==='function'){
+   const bytes=new Uint8Array(await blob.arrayBuffer());
+   if(typeof Buffer==='function')return Buffer.from(bytes).toString('base64');
+   let bin='';
+   for(let i=0;i<bytes.length;i+=0x8000)bin+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+   return btoa(bin);
+  }
+  throw Error('อ่านไฟล์ไม่สำเร็จ');
+ })();
+ if(encodedCache&&blob&&typeof blob==='object'){
+  encodedCache.set(blob,promise);
+  promise.catch(()=>{if(encodedCache.get(blob)===promise)encodedCache.delete(blob);});
+ }
+ return promise;
+}
+async function upload(blob,p){
+ const data=await base64(blob);
+ const fileId=await rpc('upload',{...p,mime:blob.type||'application/octet-stream',base64:data});
+ if(encodedCache&&blob&&typeof blob==='object')encodedCache.delete(blob);
+ return fileId;
+}
 function assertSheet(record){if(record.sheetId&&record.sheetId!==config.sheetId)throw Error('ข้อมูลนี้เป็นของชีตอื่น กรุณาเลือกชีตเดิม');}
 export async function syncImport(batch,products,onProgress=()=>{}){
  assertSheet(batch);
@@ -63,14 +99,25 @@ function requireCompletePhotos(p){
 }
 export async function saveProduct(p,onProgress=()=>{}){
  requireCompletePhotos(p);assertSheet(p);if(!p.dirty&&p.baseRevision)return;
- const batch=await db.get('imports',p.importId);
- if(batch){assertSheet(batch);if(!batch.synced)await syncImport(batch,(await db.all('products')).filter(x=>x.importId===batch.id),(msg,pct)=>onProgress(msg,pct/4));}
- const history=await itemHistory(p.code,p),latest=history.at(-1);
  if(!String(p.fields?.photographer||'').trim())throw Error('กรุณาระบุชื่อผู้ถ่าย');
+ const batch=p.importId&&!p.importSynced?await db.get('imports',p.importId):null;
+ if(batch){assertSheet(batch);if(!batch.synced)await syncImport(batch,(await db.all('products')).filter(x=>x.importId===batch.id),(msg,pct)=>onProgress(msg,pct/4));}
+ const hasPending=ANGLES.some(a=>(p.photos?.[a.id]||[]).some(photo=>!photo.fileId));
+ let history;
+ if(hasPending&&!p.pendingRevision){
+  const [resolvedHistory]=await Promise.all([
+   itemHistory(p.code,p),
+   uploadProductPhotos(p,(message,percent)=>onProgress(message,25+0.65*percent))
+  ]);
+  history=resolvedHistory;
+ }else{
+  history=await itemHistory(p.code,p);
+ }
+ const latest=history.at(-1);
  if(p.pendingRevision&&latest?.[0]===p.pendingRevision){await rpc('revision',{id:p.pendingRevision,productId:p.id});p.baseRevision=p.pendingRevision;p.itemHead=p.pendingRevision;p.revisionNumber=history.length;p.newRevision=false;p.pendingRevision=null;p.dirty=false;delete p.remoteUpdate;p.syncedAt=latest[2];p.sheetId=config.sheetId;await db.put('products',p);return;}
  if(!p.itemHead&&!p.baseRevision&&latest){p.itemHead=latest[0];await db.put('products',p);}
  if((latest?.[0]||null)!==(p.itemHead||p.baseRevision||null))throw Error('มีเวอร์ชันใหม่ในชีต กรุณาตรวจประวัติก่อนบันทึก');
- await uploadProductPhotos(p,(message,percent)=>onProgress(message,25+0.65*percent));
+ if(!hasPending||p.pendingRevision)await uploadProductPhotos(p,(message,percent)=>onProgress(message,25+0.65*percent));
  p.pendingRevision=p.pendingRevision||uid();await db.put('products',p);
  const photos=Object.fromEntries(ANGLES.map(a=>[a.id,(p.photos?.[a.id]||[]).map(x=>({id:x.id,fileId:x.fileId,name:x.name||'',size:x.size||0}))]));
  const snapCompany=String(p.stockCompany||'').trim().toUpperCase(),snapLocation=String(p.stockLocation||'').trim(),snapStatus=normalizeInventoryStatus(p.stockStatus||'');
@@ -145,26 +192,45 @@ export async function deleteImport(batchId,confirmName,onProgress=()=>{}){
  }while(!result.deleted);
 }
 
-export async function uploadProductPhotos(p,onProgress=()=>{},concurrency=3){
+export async function uploadProductPhotos(p,onProgress=()=>{},concurrency=5){
  assertSheet(p);
- const batch=await db.get('imports',p.importId);
- if(batch&&!batch.synced)await syncImport(batch,(await db.all('products')).filter(x=>x.importId===batch.id),message=>onProgress(message,0));
  const slots=ANGLES.flatMap(a=>(p.photos?.[a.id]||[]).map(photo=>({a,photo}))),total=slots.length;
- let done=slots.filter(x=>x.photo.fileId).length;onProgress('อัปโหลดรูป '+done+'/'+total,total?Math.floor(done/total*100):100);
+ let done=slots.filter(x=>x.photo.fileId).length;
  const pending=slots.filter(x=>!x.photo.fileId);
- if(!pending.length)return;
+ if(!pending.length){onProgress('อัปโหลดรูป '+done+'/'+total,total?Math.floor(done/total*100):100);return;}
+ if(p.importId&&!p.importSynced){
+  const batch=await db.get('imports',p.importId);
+  if(batch&&!batch.synced)await syncImport(batch,(await db.all('products')).filter(x=>x.importId===batch.id),message=>onProgress(message,0));
+ }
+ onProgress('อัปโหลดรูป '+done+'/'+total,total?Math.floor(done/total*100):100);
  const workers=Math.min(Math.max(1,concurrency),pending.length);
+ // Prefetch pending assets from IndexedDB concurrently and pre-encode a bounded lookahead window.
+ const assetLoads=pending.map(({photo})=>Promise.resolve().then(()=>db.get('assets',photo.id)).then(asset=>({ok:true,asset}),error=>({ok:false,error})));
+ let preEncodedTo=0;
+ function schedulePreEncode(upTo){
+  const end=Math.min(pending.length,upTo);
+  while(preEncodedTo<end){
+   const idx=preEncodedTo++;
+   assetLoads[idx].then(res=>{if(res.ok&&!res.asset?.fileId&&canPreEncode(res.asset?.blob))base64(res.asset.blob).catch(()=>{});});
+  }
+ }
+ schedulePreEncode(workers+2);
  let cursor=0,firstError=null;
  async function runWorker(){
   while(!firstError){
    const idx=cursor++;if(idx>=pending.length)return;
+   schedulePreEncode(idx+workers+2);
    const {a,photo}=pending[idx];
    try{
-    const asset=await db.get('assets',photo.id);if(!asset?.blob&&!asset?.fileId)throw Error('ไม่พบไฟล์รูปต้นฉบับ กรุณาเลือกรูปใหม่');
+    const loaded=await assetLoads[idx];
+    if(!loaded.ok)throw loaded.error;
+    const asset=loaded.asset;
+    if(!asset?.blob&&!asset?.fileId)throw Error('ไม่พบไฟล์รูปต้นฉบับ กรุณาเลือกรูปใหม่');
     photo.fileId=asset.fileId||await upload(asset.blob,{key:'photo-'+photo.id,kind:'photo',productId:p.id,angle:a.id,name:photo.name||p.code+'.jpg'});
-    await db.put('assets',{...asset,fileId:photo.fileId});
     // Preserve fields and photos edited while the upload was in flight.
-    await db.markPhotoUploaded(p.id,photo.id,photo.fileId);
+    const writes=[db.markPhotoUploaded(p.id,photo.id,photo.fileId)];
+    if(asset.fileId!==photo.fileId)writes.push(db.put('assets',{...asset,fileId:photo.fileId}));
+    await Promise.all(writes);
     done++;onProgress('อัปโหลดรูป '+done+'/'+total,Math.floor(done/total*100));
    }catch(e){
     if(!firstError)firstError=e;

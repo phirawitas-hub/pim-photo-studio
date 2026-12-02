@@ -4,6 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {
  STUDIO_DEFAULTS,
  STUDIO_MODEL_VERSION,
+ STUDIO_MODE_VERSION,
  normalizeStudioSettings,
  studioFilename,
  measureAlphaBounds,
@@ -70,20 +71,38 @@ function makeCanvasDoc(initialRgba,width,height){
  };
 }
 
-test('normalizeStudioSettings defaults to fast u2netp, migrates v1 isnet_quint8, and keeps explicit v2 choices',()=>{
+test('normalizeStudioSettings defaults to off + fast u2netp, migrates v1 mode/model, and keeps explicit v2 choices',()=>{
  assert.deepEqual(normalizeStudioSettings(),STUDIO_DEFAULTS);
+ assert.equal(STUDIO_DEFAULTS.mode,'off');
+ assert.equal(STUDIO_DEFAULTS.modeVersion,STUDIO_MODE_VERSION);
+ assert.equal(STUDIO_MODE_VERSION,2);
  assert.equal(STUDIO_DEFAULTS.model,'u2netp');
 
- // Legacy v1 settings (no modelVersion) migrate from slow CPU isnet_quint8 -> u2netp.
- const migrated=normalizeStudioSettings({mode:'ask',output:'studio-white',model:'isnet_quint8'});
- assert.equal(migrated.model,'u2netp');
- assert.equal(migrated.modelVersion,STUDIO_MODEL_VERSION);
+ // Legacy v1 settings (no modelVersion/modeVersion) migrate slow ISNet -> u2netp AND ask -> off.
+ const migratedV1=normalizeStudioSettings({mode:'ask',output:'studio-white',model:'isnet_quint8'});
+ assert.equal(migratedV1.mode,'off');
+ assert.equal(migratedV1.modeVersion,STUDIO_MODE_VERSION);
+ assert.equal(migratedV1.model,'u2netp');
+ assert.equal(migratedV1.modelVersion,STUDIO_MODEL_VERSION);
 
- // Explicit v2 choice of isnet_quint8 or isnet_fp16 is preserved.
+ // Devices that already had modelVersion:2 earlier today (mode:'ask' or 'auto-white' without modeVersion) reset to 'off'.
+ const migratedAsk=normalizeStudioSettings({mode:'ask',output:'studio-white',model:'u2netp',modelVersion:2});
+ assert.equal(migratedAsk.mode,'off');
+ assert.equal(migratedAsk.modeVersion,STUDIO_MODE_VERSION);
+ const migratedAuto=normalizeStudioSettings({mode:'auto-white',output:'studio-white',model:'u2netp',modelVersion:2});
+ assert.equal(migratedAuto.mode,'off');
+ assert.equal(migratedAuto.modeVersion,STUDIO_MODE_VERSION);
+
+ // Explicit v2 mode choices ('ask', 'auto-white', 'off') and explicit v2 models are preserved.
  assert.deepEqual(
-  normalizeStudioSettings({mode:'bogus',output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:0,shadow:false,studioLight:1}),
-  {mode:'ask',output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:false,shadow:false,studioLight:true}
+  normalizeStudioSettings({mode:'ask',modeVersion:2,output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:0,shadow:false,studioLight:1}),
+  {mode:'ask',modeVersion:2,output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:false,shadow:false,studioLight:true}
  );
+ assert.equal(normalizeStudioSettings({mode:'auto-white',modeVersion:2}).mode,'auto-white');
+ assert.equal(normalizeStudioSettings({mode:'off',modeVersion:2}).mode,'off');
+
+ // Invalid v2 mode falls back to default 'off'.
+ assert.equal(normalizeStudioSettings({mode:'bogus',modeVersion:2}).mode,'off');
 });
 
 test('studioFilename strips prior extensions/suffixes and picks expected extension',()=>{
@@ -404,11 +423,13 @@ test('processStudioPhoto runs fast u2netp session pipeline and supports ISNet fa
  assert.equal(formatStudioProgress('fetch:wasm',1,4).percent,25);
 });
 
-test('store.mjs exports replacePhoto and app.mjs preserves test boundaries',async()=>{
+test('store.mjs exports replacePhoto and app.mjs preserves test boundaries and skips warmup in off mode',async()=>{
  const storeCode=await readFile(new URL('../store.mjs',import.meta.url),'utf8');
  assert.match(storeCode,/export async function replacePhoto\(/);
  const appCode=await readFile(new URL('../app.mjs',import.meta.url),'utf8');
  assert.ok(appCode.includes("import {normalizeStudioSettings,processStudioPhoto,preloadStudioModel,warmupStudioModel} from './studio-backdrop.mjs"));
  assert.ok(appCode.indexOf('function currentPhotographer(')<appCode.indexOf('async function addPhotos('));
  assert.ok(appCode.indexOf('function openCamera(angle){')<appCode.indexOf('const fieldList='));
+ const gallerySlice=appCode.slice(appCode.indexOf('function renderGallery(){'),appCode.indexOf('async function photoUrl('));
+ assert.match(gallerySlice,/if\(prefs\.mode!=='off'&&prefs\.model==='u2netp'/);
 });

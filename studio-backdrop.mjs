@@ -1,8 +1,10 @@
-import {optimizePhoto} from './photo-optimize.mjs';
+import {optimizePhoto} from './photo-optimize.mjs?v=20261202manualsave';
 
 export const STUDIO_MODEL_VERSION=2;
+export const STUDIO_MODE_VERSION=2;
 export const STUDIO_DEFAULTS=Object.freeze({
- mode:'ask',
+ mode:'off',
+ modeVersion:STUDIO_MODE_VERSION,
  output:'studio-white',
  model:'u2netp',
  modelVersion:STUDIO_MODEL_VERSION,
@@ -36,13 +38,20 @@ const warmedModels=new Set();
 export function normalizeStudioSettings(raw={}){
  const src=raw&&typeof raw==='object'?raw:{};
  const prevVersion=Number(src.modelVersion)||0;
+ const prevModeVersion=Number(src.modeVersion)||0;
  let model=VALID_MODELS.has(src.model)?src.model:STUDIO_DEFAULTS.model;
  // Automatically migrate v1 default (slow CPU ISNet) to fast u2netp.
  if(prevVersion<STUDIO_MODEL_VERSION&&model==='isnet_quint8'){
   model='u2netp';
  }
+ // Reset pre-v2 persisted mode (previously defaulted to 'ask') to 'off' on all devices
+ // so every device starts in original mode until the user explicitly selects another mode.
+ const mode=prevModeVersion<STUDIO_MODE_VERSION
+  ?STUDIO_DEFAULTS.mode
+  :(VALID_MODES.has(src.mode)?src.mode:STUDIO_DEFAULTS.mode);
  return {
-  mode:VALID_MODES.has(src.mode)?src.mode:STUDIO_DEFAULTS.mode,
+  mode,
+  modeVersion:STUDIO_MODE_VERSION,
   output:VALID_OUTPUTS.has(src.output)?src.output:STUDIO_DEFAULTS.output,
   model,
   modelVersion:STUDIO_MODEL_VERSION,

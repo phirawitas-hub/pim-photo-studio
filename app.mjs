@@ -10,11 +10,11 @@ initTheme();
 import {SCRIPT_URL} from './deployment.mjs';
 import {ANGLES,MAX_PHOTOS,uid,esc,progress,status,angleNotApplicable,validatePhotos,validatePhotoFile,mappedProducts,safeId} from './core.mjs?v=20261120jobclose';
 import * as db from './store.mjs?v=20261126fastsync';
-import * as cloud from './google.mjs?v=20261126fastsync';
+import * as cloud from './google.mjs?v=20261202manualsave';
 import {openPhotoViewer} from './viewer.mjs?v=20261120studio';
-import {optimizePhoto} from './photo-optimize.mjs?v=20261126fastsync';
-import {normalizeStudioSettings,processStudioPhoto,preloadStudioModel,warmupStudioModel} from './studio-backdrop.mjs?v=20261202fastai';
-import {openStudioEditor,openBatchStudioPicker} from './studio-editor.mjs?v=20261202fastai';
+import {optimizePhoto} from './photo-optimize.mjs?v=20261202manualsave';
+import {normalizeStudioSettings,processStudioPhoto,preloadStudioModel,warmupStudioModel} from './studio-backdrop.mjs?v=20261202manualsave';
+import {openStudioEditor,openBatchStudioPicker} from './studio-editor.mjs?v=20261202manualsave';
 cloud.warmup();
 const $=s=>document.querySelector(s),main=$('#main'),modal=$('#modal'),modalContent=$('#modal-content');
 const paths={grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',camera:'M4 6h4l2-3h5l2 3h3v15H4z M16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0',import:'M12 3v12 m-5-5 5 5 5-5 M4 15v6h16v-6',export:'M12 16V3 m-5 5 5-5 5 5 M4 15v6h16v-6',settings:'M9 3h6l1 4 4 1v7l-4 1-1 4H9l-1-4-4-1V8l4-1z M15 11.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0',menu:'M5 6h14 M5 12h10 M5 18h14',search:'M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0 M15 15l6 6',check:'m5 12 4 4L19 6',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2',refresh:'M20 7a9 9 0 1 0 1 8 M20 3v5h-5',arrow:'M5 12h14 m-5-5 5 5-5 5',back:'M19 12H5 m5-5-5 5 5 5',image:'M3 3h18v18H3z m0 14 6-6 4 4 3-3 5 5 M15 7h.01',cloud:'M7 19H5a4 4 0 0 1-1-8 7 7 0 0 1 14-2 5 5 0 0 1 1 10h-2 M12 21V11 m-4 4 4-4 4 4',file:'M6 2h8l5 5v15H6z M14 2v6h5 M9 12h7 M9 16h7',close:'m6 6 12 12 M6 18 18 6',link:'m10 13 4-4 M8 16l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0 M13 7l1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0',info:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 11v6 M12 7v.01',box:'m12 3 9 5v9l-9 5-9-5V8z M3 8l9 5 9-5 M12 13v9 M7 5l10 6',wand:'m4 20 10-10 M11 7l6 6 M15 4v2 M19 8h2 M17 2l1 1 M6 4v3 M4.5 5.5h3'};
@@ -89,7 +89,10 @@ function queuePhotoUpload(p){
    uploadAgain.delete(id);
    const latest=await db.get('products',id);
    if(!latest||latest.demo||latest.closed)break;
+   const allPhotos=Object.values(latest.photos||{}).flat();
+   if(!allPhotos.length)break;
    if(!cloud.connected()){uploadStatus('ยังไม่เชื่อม Google · เก็บรูปไว้ในเครื่อง รออัปโหลด');break;}
+   const hadPending=allPhotos.some(ph=>!ph.fileId);
    await cloud.uploadProductPhotos(latest,(message,percent)=>uploadStatus(message,percent));
    if(current?.id===id){
     for(const list of Object.values(current.photos||{}))for(const ph of list){
@@ -99,27 +102,16 @@ function queuePhotoUpload(p){
    }
    if(uploadAgain.has(id))continue;
    const afterUpload=await db.get('products',id);
-   if(afterUpload&&!afterUpload.demo&&!afterUpload.closed&&afterUpload.dirty&&!afterUpload.remoteUpdate&&progress(afterUpload).handled===7&&afterUpload.fields?.photographer?.trim()){
-    const wasCurrent=current?.id===id;
-    await saveProductLocked(id,(message,percent)=>uploadStatus(message,percent));
-    uploadStatus('อัปโหลดและบันทึกสำเร็จ',100);
-    if(wasCurrent&&current?.id===id)rememberCapture(current);
-    await reloadLocal();
-    await refreshCloudFresh(true).catch(()=>{});
-    await reloadLocal();
-    if(wasCurrent&&current?.id===id){
-     const next=nextPendingSibling(afterUpload);
-     if(next){location.hash='product/'+next.id;toast('บันทึกสำเร็จ 100% · ไปชุดถัดไป: '+(stockLabel(next)||next.code));}
-     else{location.hash='products';toast('บันทึกสำเร็จ 100% · กลับรายการสินค้า');}
-    }else if(!current&&$('#table-area')){
-     refreshProductView();
-    }
+   if(afterUpload&&!afterUpload.demo&&!afterUpload.closed&&afterUpload.dirty&&progress(afterUpload).handled===7){
+    uploadStatus('อัปโหลดรูปเข้า Drive ครบแล้ว · กด “บันทึกลง Google” เพื่อบันทึกงาน',100);
+   }else if(hadPending){
+    uploadStatus('อัปโหลดรูปเข้า Drive แล้ว · ถ่ายให้ครบแล้วกด “บันทึกลง Google”',100);
    }
    if(!uploadAgain.has(id))break;
   }
  })();
  photoUploads.set(id,task);
- task.catch(e=>{uploadStatus('อัปโหลดหรือบันทึกไม่สำเร็จ · รูปยังอยู่ในเครื่อง');toast(e.message,true);updateSyncStatus();}).finally(()=>{if(photoUploads.get(id)===task)photoUploads.delete(id);});
+ task.catch(e=>{uploadStatus('อัปโหลดรูปไม่สำเร็จ · รูปยังอยู่ในเครื่อง');toast(e.message,true);updateSyncStatus();}).finally(()=>{if(photoUploads.get(id)===task)photoUploads.delete(id);});
  return task;
 }
 async function flushUnsavedDrafts(manual=false){
@@ -127,7 +119,10 @@ async function flushUnsavedDrafts(manual=false){
  const drafts=(await db.all('products')).filter(p=>!p.demo&&!p.closed&&p.dirty&&!p.remoteUpdate&&(progress(p).total>0||progress(p).waived>0));
  if(!drafts.length){if(manual)toast('ไม่มีฉบับร่างค้างอัปโหลด');return 0;}
  if(!manual){
-  for(const d of drafts)if(!photoUploads.has(d.id))queuePhotoUpload(d);
+  for(const d of drafts){
+   const hasPending=Object.values(d.photos||{}).flat().some(ph=>!ph.fileId);
+   if(hasPending&&!photoUploads.has(d.id))queuePhotoUpload(d);
+  }
   return 0;
  }
  let synced=0,missingPhotographer=0;
@@ -135,9 +130,14 @@ async function flushUnsavedDrafts(manual=false){
  for(const d of drafts){
   await queuePhotoUpload(d);
   const latest=await db.get('products',d.id);
-  if(latest&&!latest.dirty)synced++;
-  else if(latest&&progress(latest).handled===7&&!latest.fields?.photographer?.trim())missingPhotographer++;
+  if(latest&&!latest.demo&&!latest.closed&&latest.dirty&&!latest.remoteUpdate&&progress(latest).handled===7){
+   if(latest.fields?.photographer?.trim()){
+    await saveProductLocked(d.id,(message,percent)=>{busy(message,percent);uploadStatus(message,percent);});
+    synced++;
+   }else missingPhotographer++;
+  }
  }
+ if(synced)uploadStatus('บันทึกฉบับร่างขึ้นชีต '+synced+' รายการแล้ว',100);
  await refreshCloudFresh(true);
  if(missingPhotographer)toast('มีงานครบ 7 มุมที่ยังไม่ได้ระบุชื่อผู้ถ่าย '+missingPhotographer+' รายการ กรุณาเปิดรายการเพื่อระบุผู้ถ่ายก่อนบันทึก',true);
  else toast('บันทึกฉบับร่างขึ้นชีต '+synced+' รายการแล้ว');
@@ -343,7 +343,7 @@ function renderDetail(){
 function renderGallery(){
  const galleryJob=current,prefs=studioPrefs();
  const nextAngle=ANGLES.find(a=>a.required&&!current.photos?.[a.id]?.length&&!angleNotApplicable(current,a.id));
- $('#detail-content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>ภาพถ่ายสินค้า</h2>${nextAngle&&isMobileCameraDevice()?`<button class="primary next-camera" data-camera="${nextAngle.id}">${icon('camera')}ถ่ายมุมถัดไป · ${nextAngle.thai}</button>`:''}</div><small><span class="required">*</span> มุมบังคับ · ถ่ายอย่างน้อย 1 รูป หรือระบุว่าไม่มีมุมนี้</small></div><div class="panel-body"><div class="studio-mode-bar"><div class="studio-mode-info">${icon('wand')}<div><b>ตัดพื้นหลัง / ฉากขาวสตูดิโอ</b><small>เลือกให้เปิดหน้าแต่งหลังถ่าย ทำฉากขาวอัตโนมัติ หรือปิดไว้</small></div></div><div class="studio-mode-segment" role="group" aria-label="โหมดฉากขาวหลังถ่าย">${[['ask','หลังถ่ายเปิดหน้าแต่ง'],['auto-white','ฉากขาวอัตโนมัติ'],['off','ปิด (ต้นฉบับ)']].map(([id,label])=>`<button type="button" data-studio-mode="${id}" aria-pressed="${prefs.mode===id}">${label}</button>`).join('')}</div></div><div class="gallery">${[...ANGLES].sort((a,b)=>Number(!!current.photos?.[a.id]?.length)-Number(!!current.photos?.[b.id]?.length)).map(a=>{const photos=current.photos?.[a.id]||[],waived=angleNotApplicable(current,a.id);return `<article class="angle-card ${photos.length?'done':''}"><div class="angle-heading"><div><b>${a.name}${a.required?'<span class="required">*</span>':''}</b><div style="font-size:10px;color:#91a0ad;margin-top:4px">${a.thai}</div></div><small>${photos.length} / 5 รูป</small></div><div class="photo-strip">${photos.length?photos.map((ph,idx)=>`<div class="photo-tile">${icon('image')}<img data-photo="${ph.id}" data-fileid="${ph.fileId||''}" data-angle="${a.id}" data-name="${esc(ph.name||'')}" alt="${esc(a.name)} รูปที่ ${idx+1}"><button type="button" class="studio-edit-photo" data-studio-edit="${ph.id}" data-angle="${a.id}" title="ตัดพื้นหลัง / ทำฉากขาวสตูดิโอ" aria-label="ตัดพื้นหลัง / ทำฉากขาวสตูดิโอ · ${esc(a.name)} รูปที่ ${idx+1}">${icon('wand')}</button><button class="remove-photo" data-remove="${ph.id}" data-angle="${a.id}" aria-label="ลบ ${esc(a.name)} รูปที่ ${idx+1}">×</button><span class="slot">${idx+1} · ${size(ph.size||0)}</span></div>`).join(''):`<div class="photo-empty">${icon('image')}<span>${waived?'ระบุแล้ว · ไม่มีมุมนี้สำหรับสินค้า':'ยังไม่มีภาพ'+esc(a.thai)+'<br>ถ่ายรูปหรือเลือกภาพจากคลัง'}</span></div>`}</div><div class="angle-actions"><button data-camera="${a.id}" ${waived||photos.length>=MAX_PHOTOS||!isMobileCameraDevice()?'disabled':''}>${icon('camera')}ถ่ายรูป</button><button type="button" data-library="${a.id}" aria-label="เลือกจากคลังรูปภาพ · ${esc(a.name)}" ${waived||photos.length>=MAX_PHOTOS?'disabled':''}>${icon('image')}เลือกจากคลังรูปภาพ</button><input type="file" id="library-${a.id}" accept="image/jpeg,image/png,image/webp" multiple hidden>${!photos.length?`<button type="button" class="angle-waiver" data-waiver="${a.id}" aria-pressed="${waived}">${waived?'กลับมาถ่ายมุมนี้':'ไม่มีมุมนี้สำหรับสินค้า'}</button>`:''}</div></article>`;}).join('')}</div><div class="bottom-bar"><small>JPG, PNG, WebP · สูงสุด 20 MB ต่อรูป<br>เพิ่มรูปแล้วเริ่มอัปโหลดเข้า Drive อัตโนมัติ</small><div class="actions"><span>${isMobileCameraDevice()?'ใช้กล้องโทรศัพท์หรือ iPad':'เปิดหน้านี้บนโทรศัพท์หรือ iPad เพื่อถ่ายรูป'}</span></div></div></div></section>`;
+ $('#detail-content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>ภาพถ่ายสินค้า</h2>${nextAngle&&isMobileCameraDevice()?`<button class="primary next-camera" data-camera="${nextAngle.id}">${icon('camera')}ถ่ายมุมถัดไป · ${nextAngle.thai}</button>`:''}</div><small><span class="required">*</span> มุมบังคับ · ถ่ายอย่างน้อย 1 รูป หรือระบุว่าไม่มีมุมนี้</small></div><div class="panel-body"><div class="studio-mode-bar"><div class="studio-mode-info">${icon('wand')}<div><b>ตัดพื้นหลัง / ฉากขาวสตูดิโอ</b><small>เริ่มต้นเป็นปิด (ต้นฉบับ) · เลือกเปิดหน้าแต่งหลังถ่ายหรือฉากขาวอัตโนมัติได้เอง</small></div></div><div class="studio-mode-segment" role="group" aria-label="โหมดฉากขาวหลังถ่าย">${[['off','ปิด (ต้นฉบับ)'],['ask','หลังถ่ายเปิดหน้าแต่ง'],['auto-white','ฉากขาวอัตโนมัติ']].map(([id,label])=>`<button type="button" data-studio-mode="${id}" aria-pressed="${prefs.mode===id}">${label}</button>`).join('')}</div></div><div class="gallery">${[...ANGLES].sort((a,b)=>Number(!!current.photos?.[a.id]?.length)-Number(!!current.photos?.[b.id]?.length)).map(a=>{const photos=current.photos?.[a.id]||[],waived=angleNotApplicable(current,a.id);return `<article class="angle-card ${photos.length?'done':''}"><div class="angle-heading"><div><b>${a.name}${a.required?'<span class="required">*</span>':''}</b><div style="font-size:10px;color:#91a0ad;margin-top:4px">${a.thai}</div></div><small>${photos.length} / 5 รูป</small></div><div class="photo-strip">${photos.length?photos.map((ph,idx)=>`<div class="photo-tile">${icon('image')}<img data-photo="${ph.id}" data-fileid="${ph.fileId||''}" data-angle="${a.id}" data-name="${esc(ph.name||'')}" alt="${esc(a.name)} รูปที่ ${idx+1}"><button type="button" class="studio-edit-photo" data-studio-edit="${ph.id}" data-angle="${a.id}" title="ตัดพื้นหลัง / ทำฉากขาวสตูดิโอ" aria-label="ตัดพื้นหลัง / ทำฉากขาวสตูดิโอ · ${esc(a.name)} รูปที่ ${idx+1}">${icon('wand')}</button><button class="remove-photo" data-remove="${ph.id}" data-angle="${a.id}" aria-label="ลบ ${esc(a.name)} รูปที่ ${idx+1}">×</button><span class="slot">${idx+1} · ${size(ph.size||0)}</span></div>`).join(''):`<div class="photo-empty">${icon('image')}<span>${waived?'ระบุแล้ว · ไม่มีมุมนี้สำหรับสินค้า':'ยังไม่มีภาพ'+esc(a.thai)+'<br>ถ่ายรูปหรือเลือกภาพจากคลัง'}</span></div>`}</div><div class="angle-actions"><button data-camera="${a.id}" ${waived||photos.length>=MAX_PHOTOS||!isMobileCameraDevice()?'disabled':''}>${icon('camera')}ถ่ายรูป</button><button type="button" data-library="${a.id}" aria-label="เลือกจากคลังรูปภาพ · ${esc(a.name)}" ${waived||photos.length>=MAX_PHOTOS?'disabled':''}>${icon('image')}เลือกจากคลังรูปภาพ</button><input type="file" id="library-${a.id}" accept="image/jpeg,image/png,image/webp" multiple hidden>${!photos.length?`<button type="button" class="angle-waiver" data-waiver="${a.id}" aria-pressed="${waived}">${waived?'กลับมาถ่ายมุมนี้':'ไม่มีมุมนี้สำหรับสินค้า'}</button>`:''}</div></article>`;}).join('')}</div><div class="bottom-bar"><small>JPG, PNG, WebP · สูงสุด 20 MB ต่อรูป<br>เพิ่มรูปแล้วอัปโหลดเข้า Drive อัตโนมัติ · กด “บันทึกลง Google” เมื่อถ่ายครบ</small><div class="actions"><span>${isMobileCameraDevice()?'ใช้กล้องโทรศัพท์หรือ iPad':'เปิดหน้านี้บนโทรศัพท์หรือ iPad เพื่อถ่ายรูป'}</span></div></div></div></section>`;
  main.querySelectorAll('[data-studio-mode]').forEach(btn=>btn.onclick=()=>{
   saveStudioPrefs({mode:btn.dataset.studioMode}).then(()=>{if(current===galleryJob)renderDetail();}).catch(e=>toast(e.message,true));
  });
@@ -354,7 +354,6 @@ function renderGallery(){
   const updated=await db.setAngleWaiver(galleryJob.id,angle,!angleNotApplicable(galleryJob,angle));
   Object.assign(galleryJob,updated);
   if(current===galleryJob)renderDetail();
-  if(!galleryJob.demo&&progress(galleryJob).handled===7)queuePhotoUpload(galleryJob);
  }));
  main.querySelectorAll('[data-library]').forEach(button=>{
   const angle=button.dataset.library,input=$('#library-'+angle);
@@ -454,7 +453,8 @@ function hydrateImages(){
 }
 function studioPrefs(){return normalizeStudioSettings(settings?.studio);}
 async function saveStudioPrefs(patch){
- settings.studio=normalizeStudioSettings({...studioPrefs(),...patch});
+ const currentPrefs=studioPrefs();
+ settings.studio=normalizeStudioSettings({...currentPrefs,...patch,modeVersion:currentPrefs.modeVersion,modelVersion:currentPrefs.modelVersion});
  await db.put('settings',settings);
  return settings.studio;
 }
@@ -724,7 +724,35 @@ function openEditLocations(p,liveRows=[]){
  };
  renderBody();
 }
-async function saveCloud(){const missing=missingCaptureAngles(current);if(missing.length)throw Error(missingAngleMessage(missing));if(current.demo)throw Error('ข้อมูลสมมติใช้ทดลองในเครื่องเท่านั้น กรุณานำเข้าสินค้าจริงเพื่อบันทึก');if(!cloud.connected())throw Error('กรุณาเชื่อมต่อ Google ในหน้าตั้งค่าก่อน');if(current.dirty||!current.baseRevision)assignPhotographer(current,currentPhotographer());await saveDraft();if(!current.fields?.photographer?.trim())throw Error('กรุณาระบุชื่อผู้ถ่ายก่อนบันทึก');const p=current;await photoUploads.get(p.id)?.catch(()=>{});await saveProductLocked(p.id,(message,percent)=>{busy(message,percent);uploadStatus(message,percent);});uploadStatus('บันทึกลง Google สำเร็จ',100);if(current===p)rememberCapture(current);await reloadLocal();await refreshCloudFresh(true).catch(()=>{});await reloadLocal();if(current?.id!==p.id)return;const next=nextPendingSibling(p);if(next){location.hash='product/'+next.id;toast('อัปโหลดและบันทึกสำเร็จ 100% · ไปชุดถัดไป: '+(stockLabel(next)||next.code));}else{location.hash='products';toast('อัปโหลดและบันทึกสำเร็จ 100%');}}
+async function saveCloud(){
+ const missing=missingCaptureAngles(current);
+ if(missing.length)throw Error(missingAngleMessage(missing));
+ if(current.demo)throw Error('ข้อมูลสมมติใช้ทดลองในเครื่องเท่านั้น กรุณานำเข้าสินค้าจริงเพื่อบันทึก');
+ if(!cloud.connected())throw Error('กรุณาเชื่อมต่อ Google ในหน้าตั้งค่าก่อน');
+ if(current.dirty||!current.baseRevision)assignPhotographer(current,currentPhotographer());
+ if(!current.fields?.photographer?.trim()){await saveDraft();throw Error('กรุณาระบุชื่อผู้ถ่ายก่อนบันทึก');}
+ const p=current;
+ await photoUploads.get(p.id)?.catch(()=>{});
+ const stored=await db.get('products',p.id);
+ if(stored){
+  const byPhotoId=new Map(Object.values(stored.photos||{}).flat().filter(x=>x?.fileId).map(x=>[x.id,x.fileId]));
+  for(const list of Object.values(p.photos||{}))for(const ph of list){
+   if(!ph.fileId&&byPhotoId.has(ph.id))ph.fileId=byPhotoId.get(ph.id);
+  }
+ }
+ if(current===p)await saveDraft();
+ else{p.updatedAt=stamp();await db.put('products',p);}
+ await saveProductLocked(p.id,(message,percent)=>{busy(message,percent);uploadStatus(message,percent);});
+ uploadStatus('บันทึกลง Google สำเร็จ',100);
+ if(current===p)rememberCapture(current);
+ await reloadLocal();
+ await refreshCloudFresh(true).catch(()=>{});
+ await reloadLocal();
+ if(current?.id!==p.id)return;
+ const next=nextPendingSibling(p);
+ if(next){location.hash='product/'+next.id;toast('อัปโหลดและบันทึกสำเร็จ 100% · ไปชุดถัดไป: '+(stockLabel(next)||next.code));}
+ else{location.hash='products';toast('อัปโหลดและบันทึกสำเร็จ 100%');}
+}
 function updateSyncStatus(){
  const button=$('#refresh');if(button){button.disabled=syncing;button.innerHTML=icon('refresh')+(syncing?'กำลังดึงข้อมูลล่าสุด…':'รีเฟรชจากชีต');}
  const box=$('#sync-status');if(!box)return;
@@ -987,7 +1015,7 @@ function renderImports(){
 }
 function studioSettingsPanel(){
  const prefs=studioPrefs();
- return '<section class="panel"><div class="panel-head"><h2>สตูดิโอตัดพื้นหลัง / ฉากขาว</h2><span class="badge neutral">บันทึกในเครื่องนี้</span></div><div class="panel-body"><div class="grid2"><label class="field">การทำงานหลังถ่าย / เลือกรูป<select id="studio-pref-mode"><option value="ask" '+(prefs.mode==='ask'?'selected':'')+'>เปิดหน้าแต่งให้เลือกทุกครั้ง (แนะนำ)</option><option value="auto-white" '+(prefs.mode==='auto-white'?'selected':'')+'>ทำฉากขาวสตูดิโอ (AI) อัตโนมัติทันที</option><option value="off" '+(prefs.mode==='off'?'selected':'')+'>ปิด (บันทึกภาพต้นฉบับ แล้วกดแต่งทีหลังได้)</option></select></label><label class="field">รูปแบบผลลัพธ์เริ่มต้น<select id="studio-pref-output"><option value="studio-white" '+(prefs.output==='studio-white'?'selected':'')+'>ฉากขาวสตูดิโอ (AI)</option><option value="transparent" '+(prefs.output==='transparent'?'selected':'')+'>ตัดพื้นหลังโปร่งใส (PNG)</option><option value="fast-white" '+(prefs.output==='fast-white'?'selected':'')+'>ฉากขาวเร็ว (ออฟไลน์)</option></select></label></div><div class="grid2" style="margin-top:14px"><label class="field">คุณภาพโมเดล AI<select id="studio-pref-model"><option value="u2netp" '+(prefs.model==='u2netp'?'selected':'')+'>เร็วพิเศษ · ~4.6 MB (แนะนำ · ต่ำกว่า 1 วิ)</option><option value="isnet_quint8" '+(prefs.model==='isnet_quint8'?'selected':'')+'>ละเอียดสูง · ~40 MB (ISNet + WebGPU)</option><option value="isnet_fp16" '+(prefs.model==='isnet_fp16'?'selected':'')+'>ละเอียดสูงสุด · ~80 MB (ISNet FP16)</option></select></label><div class="studio-pref-checks"><label class="studio-toggle"><input type="checkbox" id="studio-pref-center" '+(prefs.autoCenter?'checked':'')+'><span>จัดสินค้ากึ่งกลางอัตโนมัติ</span></label><label class="studio-toggle"><input type="checkbox" id="studio-pref-shadow" '+(prefs.shadow?'checked':'')+'><span>เงาพื้นสตูดิโอ</span></label><label class="studio-toggle"><input type="checkbox" id="studio-pref-light" '+(prefs.studioLight?'checked':'')+'><span>ปรับแสงสว่างสตูดิโอ</span></label></div></div><p class="help">AI ทำงานบนอุปกรณ์โดยตรง ไม่ส่งภาพไปเซิร์ฟเวอร์ภายนอก · ดาวน์โหลดโมเดลครั้งแรกครั้งเดียวแล้วเบราว์เซอร์จะเก็บไว้ในเครื่อง</p><div class="actions"><button type="button" id="preload-studio-ai">'+(icon('wand'))+'ดาวน์โหลดโมเดล AI ล่วงหน้า</button></div></div></section>';
+ return '<section class="panel"><div class="panel-head"><h2>สตูดิโอตัดพื้นหลัง / ฉากขาว</h2><span class="badge neutral">บันทึกในเครื่องนี้</span></div><div class="panel-body"><div class="grid2"><label class="field">การทำงานหลังถ่าย / เลือกรูป<select id="studio-pref-mode"><option value="off" '+(prefs.mode==='off'?'selected':'')+'>ปิด (ต้นฉบับ · ค่าเริ่มต้น — กดแต่งทีหลังได้)</option><option value="ask" '+(prefs.mode==='ask'?'selected':'')+'>เปิดหน้าแต่งให้เลือกทุกครั้ง</option><option value="auto-white" '+(prefs.mode==='auto-white'?'selected':'')+'>ทำฉากขาวสตูดิโอ (AI) อัตโนมัติทันที</option></select></label><label class="field">รูปแบบผลลัพธ์เริ่มต้น<select id="studio-pref-output"><option value="studio-white" '+(prefs.output==='studio-white'?'selected':'')+'>ฉากขาวสตูดิโอ (AI)</option><option value="transparent" '+(prefs.output==='transparent'?'selected':'')+'>ตัดพื้นหลังโปร่งใส (PNG)</option><option value="fast-white" '+(prefs.output==='fast-white'?'selected':'')+'>ฉากขาวเร็ว (ออฟไลน์)</option></select></label></div><div class="grid2" style="margin-top:14px"><label class="field">คุณภาพโมเดล AI<select id="studio-pref-model"><option value="u2netp" '+(prefs.model==='u2netp'?'selected':'')+'>เร็วพิเศษ · ~4.6 MB (แนะนำ · ต่ำกว่า 1 วิ)</option><option value="isnet_quint8" '+(prefs.model==='isnet_quint8'?'selected':'')+'>ละเอียดสูง · ~40 MB (ISNet + WebGPU)</option><option value="isnet_fp16" '+(prefs.model==='isnet_fp16'?'selected':'')+'>ละเอียดสูงสุด · ~80 MB (ISNet FP16)</option></select></label><div class="studio-pref-checks"><label class="studio-toggle"><input type="checkbox" id="studio-pref-center" '+(prefs.autoCenter?'checked':'')+'><span>จัดสินค้ากึ่งกลางอัตโนมัติ</span></label><label class="studio-toggle"><input type="checkbox" id="studio-pref-shadow" '+(prefs.shadow?'checked':'')+'><span>เงาพื้นสตูดิโอ</span></label><label class="studio-toggle"><input type="checkbox" id="studio-pref-light" '+(prefs.studioLight?'checked':'')+'><span>ปรับแสงสว่างสตูดิโอ</span></label></div></div><p class="help">AI ทำงานบนอุปกรณ์โดยตรง ไม่ส่งภาพไปเซิร์ฟเวอร์ภายนอก · ดาวน์โหลดโมเดลครั้งแรกครั้งเดียวแล้วเบราว์เซอร์จะเก็บไว้ในเครื่อง</p><div class="actions"><button type="button" id="preload-studio-ai">'+(icon('wand'))+'ดาวน์โหลดโมเดล AI ล่วงหน้า</button></div></div></section>';
 }
 function renderSettings(){
  main.innerHTML=title('WORKSPACE SETTINGS','การตั้งค่า','ข้อมูลสินค้าใน Google Sheets · รูปภาพใน Google Drive')+brandingPanel()+studioSettingsPanel()+'<section class="panel"><div class="panel-head"><h2>Google Workspace</h2><span id="google-state" class="badge '+(cloud.connected()?'complete':'neutral')+'">'+(cloud.connected()?'เชื่อมต่อแล้ว':'ยังไม่เชื่อมต่อ')+'</span></div><div class="panel-body"><p>พื้นที่ทำงานส่วนกลาง · ทุกเครื่องที่มีลิงก์ใช้ชีตและรูปชุดเดียวกัน</p><p class="help">ทุกคนที่มีลิงก์สามารถดู เพิ่ม แก้ไข และลบข้อมูลได้ โดยไม่ต้องแจ้งอีเมลล่วงหน้า ฉบับร่างที่ยังไม่บันทึกจะอยู่เฉพาะเครื่องนี้</p><div id="google-recovery" class="actions" '+(cloud.connected()?'hidden':'')+'><button id="connect-popup" class="primary">เชื่อมต่อ Google</button><a class="text-link" href="'+esc(SCRIPT_URL)+'" target="_blank" rel="noopener">เปิดบริการข้อมูลส่วนกลาง</a></div><p class="help">แอปจะเชื่อมต่ออัตโนมัติ หากเบราว์เซอร์บล็อกการเชื่อมต่อ ให้กด “เชื่อมต่อ Google” · เปิดหน้าต่าง Google นี้ค้างไว้ระหว่างใช้งาน (ย่อได้) · หากหน้าต่างไม่เปิด ให้อนุญาตป๊อปอัปสำหรับเว็บนี้ แล้วกดอีกครั้ง หลังเชื่อมครั้งแรก ระบบจะจำการเชื่อมต่อในแท็บนี้และเชื่อมกลับเองหลังรีโหลดหรืออินเทอร์เน็ตกลับมา หากปิดหน้าต่างบริการข้อมูล อาจต้องกดเชื่อมใหม่</p><div class="divider"></div><div class="actions" style="margin-top:16px"><button id="sync-data-sheet">ซิงก์สถานะลงชีต Data</button><button id="backup-drafts">ส่งออกฉบับร่างทั้งหมด</button><button id="restore-drafts">นำเข้าฉบับร่าง</button><button id="paste-drafts">วางข้อมูลฉบับร่าง</button><input id="draft-file" type="file" accept=".json" hidden></div></div></section>';

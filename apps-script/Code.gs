@@ -153,11 +153,15 @@ function append_(ss,name,rows) {
   delete PIM_TABLE_CACHE[name];
   const s=ss.getSheetByName(name),n=PIM_SCHEMA[name].length;
   if(rows.some(r=>r.length!==n))throw Error('จำนวนคอลัมน์ไม่ถูกต้อง');
-  grow_(s,s.getLastRow()+rows.length,n);
-  s.getRange(s.getLastRow()+1,1,rows.length,n).setValues(rows.map(r=>r.map(raw_)));
+  const lastRow=s.getLastRow();
+  grow_(s,lastRow+rows.length,n);
+  s.getRange(lastRow+1,1,rows.length,n).setValues(rows.map(r=>r.map(raw_)));
 }
 function scriptCache_() {
   try { return typeof CacheService!=='undefined'&&CacheService.getScriptCache?CacheService.getScriptCache():null; } catch { return null; }
+}
+function sheetId_(ss) {
+  try { return ss&&typeof ss.getId==='function'?String(ss.getId()||''):''; } catch { return ''; }
 }
 function cacheKey_(prefix,text) {
   const raw=String(prefix||'')+String(text||'');
@@ -168,27 +172,180 @@ function cacheKey_(prefix,text) {
   } catch {}
   return raw.replace(/[^\w:-]/g,'_').slice(0,180);
 }
-function ensureSchema_(ss) {
-  const cache=scriptCache_(),key='pim-schema-v3:'+ss.getId();
-  if (cache) {
-    try { if (cache.get(key)==='ok'&&ss.getSheetByName('PIM_Products')&&ss.getSheetByName('PIM_ClosedJobs')) return; } catch {}
+function cacheGetAll_(cache,keys) {
+  const out={};
+  if (!cache||!keys.length) return out;
+  try {
+    if (typeof cache.getAll==='function') {
+      const res=cache.getAll(keys);
+      return res&&typeof res==='object'?res:{};
+    }
+    for (const k of keys) {
+      const v=cache.get(k);
+      if (v!==null&&v!==undefined) out[k]=v;
+    }
+  } catch {}
+  return out;
+}
+function cacheRemoveKeys_(cache,keys) {
+  if (!cache||!keys.length) return;
+  try {
+    if (typeof cache.removeAll==='function') { cache.removeAll(keys); return; }
+    for (const k of keys) {
+      if (typeof cache.remove==='function') cache.remove(k);
+      else cache.put(k,'',1);
+    }
+  } catch {}
+}
+function clearUploadStateCache_(ss,names) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  if (!cache) return;
+  const keys=[];
+  for (const name of names) {
+    if (name==='deletions') keys.push('pim-del-ids:'+ssId);
+    if (name==='closed') keys.push('pim-closed-ids:'+ssId);
+  }
+  cacheRemoveKeys_(cache,keys);
+}
+function clearProductUploadCache_(ss,productIds) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  if (!cache||!productIds||!productIds.length) return;
+  const keys=[];
+  for (const pid of new Set(productIds.filter(Boolean))) {
+    keys.push(cacheKey_('pim-pmeta:'+ssId+':',pid),cacheKey_('pim-pdir:'+ssId+':',pid));
+    for (const angle of PIM_ANGLES) keys.push(cacheKey_('pim-leaf:'+ssId+':',pid+':'+angle));
+  }
+  cacheRemoveKeys_(cache,keys);
+}
+function clearFileKeyCache_(ss,fileKeys) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  if (!cache||!fileKeys||!fileKeys.length) return;
+  cacheRemoveKeys_(cache,[...new Set(fileKeys.filter(Boolean))].map(k=>cacheKey_('pim-fkey:'+ssId+':',k)));
+}
+function cacheFileKey_(ss,key,row) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  if (!cache||!key||!row) return;
+  try { cache.put(cacheKey_('pim-fkey:'+ssId+':',key),JSON.stringify([row[0],row[1],row[2],row[3]||'',row[4]||'']),21600); } catch {}
+}
+function findSheetRowByColA_(ss,name,key) {
+  if (!key) return null;
+  if (PIM_TABLE_CACHE[name]) return PIM_TABLE_CACHE[name].find(r=>r[0]===key)||null;
+  const s=ss&&typeof ss.getSheetByName==='function'?ss.getSheetByName(name):null;
+  if (s&&typeof s.getLastRow==='function'&&typeof s.getRange==='function') {
+    const lastRow=s.getLastRow();
+    const colRange=s.getRange(lastRow<2?1:2,1,Math.max(1,lastRow-1),1);
+    if (colRange&&typeof colRange.createTextFinder==='function') {
+      if (lastRow<2) return null;
+      const hit=colRange.createTextFinder(String(key)).matchEntireCell(true).matchCase(true).useRegularExpression(false).findNext();
+      if (!hit) return null;
+      const expectedLen=PIM_SCHEMA[name].length;
+      const cols=typeof s.getLastColumn==='function'?Math.min(Math.max(1,s.getLastColumn()),expectedLen):expectedLen;
+      const row=s.getRange(hit.getRow(),1,1,cols).getDisplayValues()[0];
+      return cols===expectedLen?row:[...row,...Array(expectedLen-cols).fill('')];
+    }
+  }
+  return table_(ss,name).find(r=>r[0]===key)||null;
+}
+function deletedImportIds_(ss,prefetched) {
+  if (PIM_TABLE_CACHE.PIM_Deletions) return new Set(PIM_TABLE_CACHE.PIM_Deletions.map(r=>r[0]));
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null,key=ssId?'pim-del-ids:'+ssId:'';
+  if (cache&&key) {
+    try {
+      const raw=prefetched?prefetched[key]:cache.get(key);
+      if (raw) {
+        const parsed=JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed);
+      }
+    } catch {}
+  }
+  const ids=table_(ss,'PIM_Deletions').map(r=>r[0]);
+  if (cache&&key) {
+    try {
+      const json=JSON.stringify(ids);
+      if (json.length<90000) cache.put(key,json,60);
+    } catch {}
+  }
+  return new Set(ids);
+}
+function closedJobIds_(ss,prefetched) {
+  if (PIM_TABLE_CACHE.PIM_ClosedJobs) return new Set(PIM_TABLE_CACHE.PIM_ClosedJobs.map(r=>r[0]));
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null,key=ssId?'pim-closed-ids:'+ssId:'';
+  if (cache&&key) {
+    try {
+      const raw=prefetched?prefetched[key]:cache.get(key);
+      if (raw) {
+        const parsed=JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed);
+      }
+    } catch {}
+  }
+  const ids=table_(ss,'PIM_ClosedJobs').map(r=>r[0]);
+  if (cache&&key) {
+    try {
+      const json=JSON.stringify(ids);
+      if (json.length<90000) cache.put(key,json,60);
+    } catch {}
+  }
+  return new Set(ids);
+}
+function productFolderName_(product,productId) {
+  const scopeParts=[product[1],product[8],product[9],product[10]].map(v=>String(v||'').trim()).filter(Boolean);
+  return (scopeParts.join(' - ')+' - '+productId).replace(/[\/\\\x00-\x1f]/g,'_').slice(0,180);
+}
+function productUploadMeta_(ss,productId,prefetched) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null,key=ssId?cacheKey_('pim-pmeta:'+ssId+':',productId):'';
+  if (cache&&key) {
+    try {
+      const raw=prefetched?prefetched[key]:cache.get(key);
+      if (raw) {
+        const parsed=JSON.parse(raw);
+        if (parsed&&typeof parsed.folderName==='string') return parsed;
+      }
+    } catch {}
+  }
+  const product=findSheetRowByColA_(ss,'PIM_Products',productId);
+  if (!product) return null;
+  const meta={importId:String(product[4]||''),folderName:productFolderName_(product,productId)};
+  if (cache&&key) { try { cache.put(key,JSON.stringify(meta),600); } catch {} }
+  return meta;
+}
+function cachedFileByKey_(ss,key,prefetched) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null,ckey=ssId?cacheKey_('pim-fkey:'+ssId+':',key):'';
+  if (cache&&ckey) {
+    try {
+      const raw=prefetched?prefetched[ckey]:cache.get(ckey);
+      if (raw) {
+        const parsed=JSON.parse(raw);
+        if (Array.isArray(parsed)&&parsed.length>=5&&parsed[0]===key) return parsed;
+      }
+    } catch {}
+  }
+  return null;
+}
+function ensureSchema_(ss,prefetched) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null,key=ssId?'pim-schema-v3:'+ssId:'';
+  if (cache&&key) {
+    try {
+      const hit=prefetched?prefetched[key]:cache.get(key);
+      if (hit==='ok'&&ss.getSheetByName('PIM_Products')&&ss.getSheetByName('PIM_ClosedJobs')) return;
+    } catch {}
   }
   schema_(ss);
-  if (cache) { try { cache.put(key,'ok',600); } catch {} }
+  if (cache&&key) { try { cache.put(key,'ok',600); } catch {} }
 }
 function root_(ss) {
   const props=PropertiesService.getUserProperties(),key='pim-root-'+ss.getId(),id=props.getProperty(key);
   if(id) {const f=DriveApp.getFolderById(id);if(!f.isTrashed())return f;}
   const f=DriveApp.createFolder('PIM Photo Studio - '+ss.getName());props.setProperty(key,f.getId());return f;
 }
-function folder_(parent,name,useLock) {
+function folderWithMeta_(parent,name,useLock) {
   const cache=scriptCache_(),key=cache?cacheKey_('pim-dir:'+(typeof parent.getId==='function'?parent.getId():'')+':',name):'';
   if (cache&&key) {
     try {
       const cachedId=cache.get(key);
       if (cachedId) {
         const cached=DriveApp.getFolderById(cachedId);
-        if (cached&&!cached.isTrashed()) return cached;
+        if (cached&&!cached.isTrashed()) return {folder:cached,created:false};
       }
     } catch {}
   }
@@ -196,23 +353,86 @@ function folder_(parent,name,useLock) {
   if (found.hasNext()) {
     const f=found.next();
     if (cache&&key&&typeof f.getId==='function') { try { cache.put(key,f.getId(),21600); } catch {} }
-    return f;
+    return {folder:f,created:false};
   }
-  let f;
+  let f,created=false;
   if (useLock&&typeof LockService!=='undefined'&&LockService.getScriptLock) {
     const lock=LockService.getScriptLock();
     if (!lock.tryLock(15000)) throw Error('มีงานบันทึกอยู่ กรุณาลองใหม่');
     try {
       const retry=parent.getFoldersByName(name);
-      f=retry.hasNext()?retry.next():parent.createFolder(name);
+      if (retry.hasNext()) f=retry.next();
+      else { f=parent.createFolder(name); created=true; }
     } finally {
       lock.releaseLock();
     }
   } else {
     f=parent.createFolder(name);
+    created=true;
   }
   if (cache&&key&&typeof f.getId==='function') { try { cache.put(key,f.getId(),21600); } catch {} }
-  return f;
+  return {folder:f,created};
+}
+function folder_(parent,name,useLock) {
+  return folderWithMeta_(parent,name,useLock).folder;
+}
+function resolveUploadFolder_(ss,p,pmeta,prefetched) {
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  if (p.kind==='photo') {
+    const pdirKey=ssId?cacheKey_('pim-pdir:'+ssId+':',p.productId):'';
+    const leafKey=ssId?cacheKey_('pim-leaf:'+ssId+':',p.productId+':'+p.angle):'';
+    if (cache&&leafKey) {
+      try {
+        const rawLeaf=prefetched?prefetched[leafKey]:cache.get(leafKey);
+        if (rawLeaf) {
+          const parsed=JSON.parse(rawLeaf);
+          if (parsed&&parsed.id&&parsed.folderName===pmeta.folderName) {
+            const cached=DriveApp.getFolderById(parsed.id);
+            if (cached&&!cached.isTrashed()) return {folder:cached,created:false};
+          }
+        }
+      } catch {}
+    }
+    let prodDir=null;
+    if (cache&&pdirKey) {
+      try {
+        const rawDir=prefetched?prefetched[pdirKey]:cache.get(pdirKey);
+        if (rawDir) {
+          const parsed=JSON.parse(rawDir);
+          if (parsed&&parsed.id&&parsed.folderName===pmeta.folderName) {
+            const cached=DriveApp.getFolderById(parsed.id);
+            if (cached&&!cached.isTrashed()) prodDir=cached;
+          }
+        }
+      } catch {}
+    }
+    if (!prodDir) {
+      prodDir=folder_(root_(ss),pmeta.folderName,true);
+      if (cache&&pdirKey&&typeof prodDir.getId==='function') {
+        try { cache.put(pdirKey,JSON.stringify({id:prodDir.getId(),folderName:pmeta.folderName}),21600); } catch {}
+      }
+    }
+    const leaf=folderWithMeta_(prodDir,p.angle,true);
+    if (cache&&leafKey&&typeof leaf.folder.getId==='function') {
+      try { cache.put(leafKey,JSON.stringify({id:leaf.folder.getId(),folderName:pmeta.folderName}),21600); } catch {}
+    }
+    return leaf;
+  }
+  const importsKey=ssId?'pim-imports-dir:'+ssId:'';
+  if (cache&&importsKey) {
+    try {
+      const cachedId=prefetched?prefetched[importsKey]:cache.get(importsKey);
+      if (cachedId) {
+        const cached=DriveApp.getFolderById(cachedId);
+        if (cached&&!cached.isTrashed()) return {folder:cached,created:false};
+      }
+    } catch {}
+  }
+  const imports=folderWithMeta_(root_(ss),'Imports',true);
+  if (cache&&importsKey&&typeof imports.folder.getId==='function') {
+    try { cache.put(importsKey,imports.folder.getId(),21600); } catch {}
+  }
+  return imports;
 }
 function upload_(ss,p) {
   id_(p.key);
@@ -229,24 +449,42 @@ function upload_(ss,p) {
   } else {
     if(!/\.(xlsx|xls|csv)$/i.test(p.name||''))throw Error('รองรับไฟล์ Excel/CSV เท่านั้น');
   }
-  assertActiveImport_(ss,'upload',p);
-  if(p.productId&&table_(ss,'PIM_ClosedJobs').some(r=>r[0]===p.productId))throw Error('งาน Location นี้ปิดแล้ว กรุณากลับรายการสินค้าแล้วรีเฟรช');
-  const quickPrev=table_(ss,'PIM_Files').find(r=>r[0]===p.key);
-  if(quickPrev) {if(quickPrev[2]!==p.kind||quickPrev[3]!==(p.productId||'')||quickPrev[4]!==(p.angle||''))throw Error('รหัสไฟล์ซ้ำ');return quickPrev[1];}
-  let parent=root_(ss);
+  const ssId=sheetId_(ss),cache=ssId?scriptCache_():null;
+  const delKey=ssId?'pim-del-ids:'+ssId:'',closedKey=ssId?'pim-closed-ids:'+ssId:'';
+  const fkeyKey=ssId?cacheKey_('pim-fkey:'+ssId+':',p.key):'';
+  const schemaKey=ssId?'pim-schema-v3:'+ssId:'';
+  const preKeys=cache?[delKey,fkeyKey,...(p.kind==='photo'?[closedKey,cacheKey_('pim-pmeta:'+ssId+':',p.productId),cacheKey_('pim-pdir:'+ssId+':',p.productId),cacheKey_('pim-leaf:'+ssId+':',p.productId+':'+p.angle)]:['pim-imports-dir:'+ssId])].filter(Boolean):[];
+  const prefetched=cache?cacheGetAll_(cache,preKeys):null;
+  const deleted=deletedImportIds_(ss,prefetched);
+  let pmeta=null;
   if(p.kind==='photo') {
-    const product=table_(ss,'PIM_Products').find(r=>r[0]===p.productId);if(!product)throw Error('ไม่พบสินค้าในชีต');
-    const scopeParts=[product[1],product[8],product[9],product[10]].map(v=>String(v||'').trim()).filter(Boolean);
-    const folderName=(scopeParts.join(' - ')+' - '+p.productId).replace(/[\/\\\x00-\x1f]/g,'_').slice(0,180);
-    parent=folder_(folder_(parent,folderName,true),p.angle,true);
+    pmeta=productUploadMeta_(ss,p.productId,prefetched);
+    if(!pmeta)throw Error('ไม่พบสินค้าในชีต');
+    if(deleted.size&&pmeta.importId&&deleted.has(pmeta.importId))throw Error('ไฟล์นำเข้านี้ถูกลบแล้ว กรุณารีเฟรชข้อมูล');
+    if(closedJobIds_(ss,prefetched).has(p.productId))throw Error('งาน Location นี้ปิดแล้ว กรุณากลับรายการสินค้าแล้วรีเฟรช');
   } else {
-    parent=folder_(parent,'Imports',true);
+    const importId=String(p.key||'').replace(/^import-/,'');
+    if(deleted.size&&importId&&deleted.has(importId))throw Error('ไฟล์นำเข้านี้ถูกลบแล้ว กรุณารีเฟรชข้อมูล');
   }
+  const quickPrev=cachedFileByKey_(ss,p.key,prefetched)||findSheetRowByColA_(ss,'PIM_Files',p.key);
+  if(quickPrev) {
+    if(quickPrev[2]!==p.kind||quickPrev[3]!==(p.productId||'')||quickPrev[4]!==(p.angle||''))throw Error('รหัสไฟล์ซ้ำ');
+    cacheFileKey_(ss,p.key,quickPrev);
+    return quickPrev[1];
+  }
+  const resolvedFolder=resolveUploadFolder_(ss,p,pmeta,prefetched);
+  const parent=resolvedFolder.folder;
   const name=p.key+'__'+String(p.name||'file').replace(/[\/\\\x00-\x1f]/g,'_').slice(0,180);
   // Deterministic name also recovers an upload if the previous response was lost.
-  const found=parent.getFilesByName(name);
-  const createdNew=!found.hasNext();
-  const file=createdNew?parent.createFile(Utilities.newBlob(bytes,p.mime||'application/octet-stream',name)):found.next();
+  let createdNew,file;
+  if(resolvedFolder.created) {
+    createdNew=true;
+    file=parent.createFile(Utilities.newBlob(bytes,p.mime||'application/octet-stream',name));
+  } else {
+    const found=parent.getFilesByName(name);
+    createdNew=!found.hasNext();
+    file=createdNew?parent.createFile(Utilities.newBlob(bytes,p.mime||'application/octet-stream',name)):found.next();
+  }
   const lock=LockService.getScriptLock();
   if(!lock.tryLock(30000)){
     if(createdNew){try{file.setTrashed(true);}catch{}}
@@ -254,16 +492,23 @@ function upload_(ss,p) {
   }
   try {
     PIM_TABLE_CACHE={};
-    ensureSchema_(ss);
-    assertActiveImport_(ss,'upload',p);
-    if(p.productId&&table_(ss,'PIM_ClosedJobs').some(r=>r[0]===p.productId))throw Error('งาน Location นี้ปิดแล้ว กรุณากลับรายการสินค้าแล้วรีเฟรช');
-    const previous=table_(ss,'PIM_Files').find(r=>r[0]===p.key);
+    const postKeys=cache?[schemaKey,delKey,fkeyKey,...(p.productId?[closedKey]:[])].filter(Boolean):[];
+    const postCache=cache?cacheGetAll_(cache,postKeys):null;
+    ensureSchema_(ss,postCache);
+    const freshDeleted=deletedImportIds_(ss,postCache);
+    const importId=p.kind==='photo'?pmeta.importId:String(p.key||'').replace(/^import-/,'');
+    if(freshDeleted.size&&importId&&freshDeleted.has(importId))throw Error('ไฟล์นำเข้านี้ถูกลบแล้ว กรุณารีเฟรชข้อมูล');
+    if(p.productId&&closedJobIds_(ss,postCache).has(p.productId))throw Error('งาน Location นี้ปิดแล้ว กรุณากลับรายการสินค้าแล้วรีเฟรช');
+    const previous=cachedFileByKey_(ss,p.key,postCache)||findSheetRowByColA_(ss,'PIM_Files',p.key);
     if(previous) {
       if(previous[2]!==p.kind||previous[3]!==(p.productId||'')||previous[4]!==(p.angle||''))throw Error('รหัสไฟล์ซ้ำ');
       if(createdNew&&file.getId()!==previous[1]){try{file.setTrashed(true);}catch{}}
+      cacheFileKey_(ss,p.key,previous);
       return previous[1];
     }
-    append_(ss,'PIM_Files',[[p.key,file.getId(),p.kind,p.productId||'',p.angle||'',bytes.length,p.mime||'application/octet-stream']]);
+    const row=[p.key,file.getId(),p.kind,p.productId||'',p.angle||'',bytes.length,p.mime||'application/octet-stream'];
+    append_(ss,'PIM_Files',[row]);
+    cacheFileKey_(ss,p.key,row);
     return file.getId();
   } catch(e) {
     if(createdNew){try{file.setTrashed(true);}catch{}}
@@ -559,6 +804,7 @@ function splitPendingStock_(ss){
  }
  if(added.length)append_(ss,'PIM_Products',added);
  delete PIM_TABLE_CACHE.PIM_Products;
+ clearProductUploadCache_(ss,touched.map(r=>r[0]));
  if(affectedBatches.size){
   const allProducts=table_(ss,'PIM_Products');
   const impSheet=ss.getSheetByName('PIM_Imports');
@@ -596,6 +842,7 @@ function setJobClosed_(ss,p){
  const existing=table_(ss,'PIM_ClosedJobs').find(r=>r[0]===id);
  if(p.closed&&!existing)append_(ss,'PIM_ClosedJobs',[[id,new Date().toISOString()]]);
  if(!p.closed&&existing)removeRows_(ss,'PIM_ClosedJobs',r=>r[0]===id);
+ clearUploadStateCache_(ss,['closed']);
  const revisions=table_(ss,'PIM_Revisions');
  const selection=table_(ss,'PIM_Selections').filter(r=>r[0]===id).pop();
  const rev=(selection?revisions.find(r=>r[0]===selection[1]):revisions.filter(r=>r[1]===id).pop())||null;
@@ -660,6 +907,7 @@ function updateJobLocations_(ss,p){
   }
  }
  delete PIM_TABLE_CACHE.PIM_Products;
+ clearProductUploadCache_(ss,[...touched.map(r=>r[0]),...removedIds]);
  const allProducts=table_(ss,'PIM_Products');
  const impSheet=ss.getSheetByName('PIM_Imports');
  if(impSheet&&impSheet.getLastRow()>1){
@@ -768,10 +1016,10 @@ function saveBranding_(ss,p){
 // Deletion is resumable: journal first, preserve shared revisions, trash owned
 // files, then remove rows. A tombstone prevents offline clients restoring jobs.
 function assertActiveImport_(ss,action,p){
- const deleted=new Set(table_(ss,'PIM_Deletions').map(r=>r[0]));if(!deleted.size)return;
+ const deleted=deletedImportIds_(ss);if(!deleted.size)return;
  const ids=[p.batchId,p.importId];if(action==='finishImport')ids.push(p.row?.[0]);if(action==='products')for(const r of p.rows||[])ids.push(r[4]);
  if(action==='upload'&&p.kind==='import')ids.push(String(p.key||'').replace(/^import-/,''));
- if(p.productId)ids.push(table_(ss,'PIM_Products').find(r=>r[0]===p.productId)?.[4]);
+ if(p.productId)ids.push(productUploadMeta_(ss,p.productId)?.importId);
  if(ids.some(id=>deleted.has(id)))throw Error('ไฟล์นำเข้านี้ถูกลบแล้ว กรุณารีเฟรชข้อมูล');
 }
 function deletionPlan_(ss,batchId,batchName){
@@ -807,8 +1055,12 @@ function deleteImport_(ss,p){
  const dataCheck=ss.getSheetByName('Data');if(dataCheck&&dataCheck.getLastRow()){const headers=dataCheck.getRange(1,1,1,dataCheck.getLastColumn()).getDisplayValues()[0];if(!headers.includes('PIM Product ID')&&!headers.includes('Import ID'))throw Error('Data ไม่มีคอลัมน์ระบุงาน จึงยังไม่ลบข้อมูล');}
  if(JSON.stringify(plan).length>45000)throw Error('งานนี้มีไฟล์มากเกินขนาดที่ลบในครั้งเดียวได้ กรุณาติดต่อผู้ดูแล');
  if(!table_(ss,'PIM_Deletions').some(r=>r[0]===p.batchId))append_(ss,'PIM_Deletions',[[p.batchId,new Date().toISOString(),plan.name,JSON.stringify(plan),'pending']]);
+ clearUploadStateCache_(ss,['deletions']);
+ const affectedFileIds=new Set([...plan.trash,...plan.fileMoves.map(m=>m.id)]);
+ const affectedFileKeys=affectedFileIds.size?table_(ss,'PIM_Files').filter(r=>affectedFileIds.has(r[1])).map(r=>r[0]):[];
  for(const m of plan.revisionMoves)moveOwner_(ss,'PIM_Revisions',0,m.id,1,m.owner);
  for(const m of plan.fileMoves)moveOwner_(ss,'PIM_Files',1,m.id,3,m.owner);
+ if(plan.fileMoves.length)clearFileKeyCache_(ss,affectedFileKeys);
  const cursor=plan.trashCursor||0;
  const limit=Number.isInteger(p.fileLimit)?Math.max(1,Math.min(20,p.fileLimit)):plan.trash.length;
  const end=Math.min(plan.trash.length,cursor+limit);
@@ -822,5 +1074,9 @@ function deleteImport_(ss,p){
  const ids=new Set(plan.productIds),revs=new Set(plan.revisionIds),files=new Set(plan.trash);
  const data=ss.getSheetByName('Data');if(data&&data.getLastRow()){const h=data.getRange(1,1,1,data.getLastColumn()).getDisplayValues()[0],id=h.indexOf('PIM Product ID'),batch=h.indexOf('Import ID');if(id<0&&batch<0)throw Error('Data ไม่มีคอลัมน์ระบุงาน จึงยังไม่ลบข้อมูล');removeRows_(ss,'Data',r=>ids.has(r[id])||r[batch]===p.batchId);}
  removeRows_(ss,'PIM_ClosedJobs',r=>ids.has(r[0]));removeRows_(ss,'PIM_Selections',r=>ids.has(r[0]));removeRows_(ss,'PIM_Revisions',r=>revs.has(r[0]));removeRows_(ss,'PIM_Files',r=>files.has(r[1]));removeRows_(ss,'PIM_Source',r=>r[0]===p.batchId);removeRows_(ss,'PIM_Products',r=>ids.has(r[0]));removeRows_(ss,'PIM_Imports',r=>r[0]===p.batchId);
- const journal=ss.getSheetByName('PIM_Deletions'),i=table_(ss,'PIM_Deletions').findIndex(r=>r[0]===p.batchId);journal.getRange(i+2,4,1,2).setValues([['{}','complete']]);delete PIM_TABLE_CACHE.PIM_Deletions;SpreadsheetApp.flush();return {deleted:true,batchId:p.batchId,files:plan.trash.length,shared:plan.fileMoves.length};
+ const journal=ss.getSheetByName('PIM_Deletions'),i=table_(ss,'PIM_Deletions').findIndex(r=>r[0]===p.batchId);journal.getRange(i+2,4,1,2).setValues([['{}','complete']]);delete PIM_TABLE_CACHE.PIM_Deletions;
+ clearUploadStateCache_(ss,['deletions','closed']);
+ clearProductUploadCache_(ss,plan.productIds);
+ clearFileKeyCache_(ss,affectedFileKeys);
+ SpreadsheetApp.flush();return {deleted:true,batchId:p.batchId,files:plan.trash.length,shared:plan.fileMoves.length};
 }

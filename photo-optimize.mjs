@@ -1,5 +1,5 @@
 // Optimize camera photos on-device before storing and uploading to Drive.
-export async function optimizePhoto(file,{maxEdge=1600,quality=0.82,skipBytes=350*1024,createImageBitmapFn=globalThis.createImageBitmap,documentObj=globalThis.document}={}){
+export async function optimizePhoto(file,{maxEdge=1600,quality=0.78,skipBytes=200*1024,targetBytes=420*1024,minQuality=0.72,createImageBitmapFn=globalThis.createImageBitmap,documentObj=globalThis.document}={}){
  let bmp;
  try{
   bmp=await createImageBitmapFn(file);
@@ -18,10 +18,17 @@ export async function optimizePhoto(file,{maxEdge=1600,quality=0.82,skipBytes=35
   canvas.width=tw;canvas.height=th;
   try{
    const ctx=canvas.getContext('2d');
+   ctx.imageSmoothingEnabled=true;
+   ctx.imageSmoothingQuality='high';
    ctx.fillStyle='#ffffff';
    ctx.fillRect(0,0,tw,th);
    ctx.drawImage(bmp,0,0,tw,th);
-   const out=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality));
+   const encode=q=>new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',q));
+   let out=await encode(quality);
+   if(out&&out.size>targetBytes&&quality>minQuality){
+    const tighter=await encode(minQuality);
+    if(tighter&&tighter.size>0&&tighter.size<out.size)out=tighter;
+   }
    if(out&&out.size>0&&out.size<file.size){
     const normalized=/\.(png|webp|jpeg|heic|heif)$/i.test(baseName)?baseName.replace(/\.(png|webp|jpeg|heic|heif)$/i,'.jpg'):/\.jpg$/i.test(baseName)?baseName:baseName+'.jpg';
     return {blob:out,name:normalized,size:out.size,optimized:true};

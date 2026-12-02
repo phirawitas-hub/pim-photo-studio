@@ -10,14 +10,17 @@ const googleSource=await readFile(new URL('../google.mjs',import.meta.url),'utf8
 const backendCode=await readFile(new URL('../apps-script/Code.gs',import.meta.url),'utf8');
 const appCode=await readFile(new URL('../app.mjs',import.meta.url),'utf8');
 
-test('optimizePhoto downscales oversized images to JPEG, skips small images, falls back if larger, and rejects broken files',async()=>{
+test('optimizePhoto downscales oversized images to JPEG, tunes quality/skipBytes, caps noisy outliers, falls back if larger, and rejects broken files',async()=>{
  const bigFile={name:'IMG_1234.PNG',size:4*1024*1024,type:'image/png'};
- let drawn=[],closed=0;
+ let drawn=[],closed=0,qualities=[],smoothing=[];
  const makeDoc=(outSize)=>({
   createElement:()=>({
    width:0,height:0,
-   getContext:()=>({fillStyle:'',fillRect:()=>{},drawImage:(_,dx,dy,dw,dh)=>drawn.push([dw,dh])}),
-   toBlob:(cb,mime,q)=>cb({size:outSize,type:mime,quality:q})
+   getContext:()=>{
+    const c={fillStyle:'',fillRect:()=>{},drawImage:(_,dx,dy,dw,dh)=>{drawn.push([dw,dh]);smoothing.push(c.imageSmoothingQuality);}};
+    return c;
+   },
+   toBlob:(cb,mime,q)=>{qualities.push(q);const sz=typeof outSize==='function'?outSize(q):outSize;cb({size:sz,type:mime,quality:q});}
   })
  });
  const optimized=await optimizePhoto(bigFile,{
@@ -28,7 +31,29 @@ test('optimizePhoto downscales oversized images to JPEG, skips small images, fal
  assert.equal(optimized.name,'IMG_1234.jpg');
  assert.equal(optimized.size,240*1024);
  assert.deepEqual(drawn,[[1600,1200]]);
+ assert.equal(smoothing[0],'high');
+ assert.deepEqual(qualities,[0.78]);
  assert.equal(closed,1);
+
+ // Medium 260 KB photo (<= 1600px, > 200 KB skipBytes) is now compressed instead of skipped.
+ qualities=[];
+ const mediumFile={name:'medium.jpg',size:260*1024,type:'image/jpeg'};
+ const compressedMed=await optimizePhoto(mediumFile,{
+  createImageBitmapFn:async()=>({width:1400,height:1050,close(){}}),
+  documentObj:makeDoc(140*1024)
+ });
+ assert.equal(compressedMed.optimized,true);
+ assert.equal(compressedMed.size,140*1024);
+
+ // Noisy outlier > 420 KB retries once at minQuality (0.72) and picks the smaller JPEG.
+ qualities=[];
+ const outlier=await optimizePhoto(bigFile,{
+  createImageBitmapFn:async()=>({width:3000,height:2250,close(){}}),
+  documentObj:makeDoc(q=>q>0.75?560*1024:310*1024)
+ });
+ assert.equal(outlier.optimized,true);
+ assert.equal(outlier.size,310*1024);
+ assert.deepEqual(qualities,[0.78,0.72]);
 
  const smallFile={name:'small.jpg',size:180*1024,type:'image/jpeg'};
  const skipped=await optimizePhoto(smallFile,{
@@ -333,4 +358,208 @@ test('pullCloud loads bases after reloadLocal, handles splitPendingStock race, r
  // Second pull: legacyKey cached & no unsplit legacy rows -> does NOT re-scan 65k stock sheet!
  await ctx.refreshCloud(true);
  assert.equal(legacyStockCalls,1);
+});
+
+test('google.mjs defaults to concurrency 5, pre-encodes real Blobs, and overlaps itemHistory with pending photo uploads in saveProduct',async()=>{
+ const rows=new Map(),assets=new Map();
+ let activeUploads=0,maxActive=0,rpcUploads=0,historyStarted=false,uploadDuringHistory=false;
+ const ctx=vm.createContext({
+  ANGLES:[{id:'top'},{id:'under'},{id:'left'},{id:'right'},{id:'inner'},{id:'outer'},{id:'delivery'}],
+  validatePhotos:()=>[],
+  uid:()=>'rev-new-1',
+  normalizeInventoryStatus:v=>v||'',
+  Blob,Uint8Array,Buffer,WeakMap,Set,Map,Promise,Math,Error,Date,Array,Object,JSON,Number,String,Boolean,
+  setTimeout:(fn)=>fn(),clearTimeout:()=>{},
+  db:{
+   get:async(t,id)=>structuredClone((t==='assets'?assets:rows).get(id)),
+   put:async(t,v)=>(t==='assets'?assets:rows).set(v.id,structuredClone(v)),
+   markPhotoUploaded:async(pid,photoId,fileId)=>{
+    const p=rows.get(pid);
+    for(const list of Object.values(p.photos||{}))for(const ph of list)if(ph.id===photoId)ph.fileId=fileId;
+   },
+   all:async()=>[]
+  },
+  console
+ });
+ vm.runInContext(googleSource.replace(/^import .*;$/gm,'').replace(/export /g,''),ctx);
+ vm.runInContext("config={sheetId:'sheet'}",ctx);
+
+ const ids=['p1','p2','p3','p4','p5','p6','p7'];
+ const p={
+  id:'prod-fast',code:'SKU-FAST',importId:'b1',importSynced:true,dirty:true,
+  fields:{photographer:'Staff'},
+  photos:{
+   top:[{id:'p1',name:'1.jpg'}],under:[{id:'p2',name:'2.jpg'}],left:[{id:'p3',name:'3.jpg'}],
+   right:[{id:'p4',name:'4.jpg'}],inner:[{id:'p5',name:'5.jpg'}],outer:[{id:'p6',name:'6.jpg'}],
+   delivery:[{id:'p7',name:'7.jpg'}]
+  }
+ };
+ rows.set(p.id,structuredClone(p));
+ for(const id of ids)assets.set(id,{id,blob:new Blob([new Uint8Array([0xff,0xd8,0xff,0xe0,1,2,3])],{type:'image/jpeg'})});
+
+ ctx.rpcOnce=async(action,payload)=>{
+  if(action==='upload'){
+   rpcUploads++;
+   activeUploads++;
+   maxActive=Math.max(maxActive,activeUploads);
+   if(historyStarted)uploadDuringHistory=true;
+   assert.equal(payload.base64,'/9j/4AECAw==');
+   await new Promise(r=>setImmediate(r));
+   activeUploads--;
+   return 'drv-'+payload.key;
+  }
+  if(action==='itemHistory'){
+   historyStarted=true;
+   await new Promise(r=>setImmediate(r));
+   historyStarted=false;
+   return [];
+  }
+  if(action==='revision'){
+   return {id:payload.id,at:'2026-12-02T00:00:00Z',number:1};
+  }
+  throw Error('unexpected action '+action);
+ };
+
+ await ctx.saveProduct(p);
+ assert.equal(rpcUploads,7);
+ assert.equal(maxActive,5);
+ assert.equal(uploadDuringHistory,true);
+ assert.equal(p.baseRevision,'rev-new-1');
+ assert.equal(p.dirty,false);
+});
+
+test('Apps Script upload caches metadata/folders/file keys, uses TextFinder without full-table scans, and invalidates immediately on close/delete',()=>{
+ const tables=new Map([
+  ['PIM_Products',[['p1','SKU1','Item','','b1','Form','9','2026-12-02T00:00:00Z','VP','A','Good','5']]],
+  ['PIM_Imports',[['b1','req.xlsx','2026-12-02T00:00:00Z','drv0','Form','1']]],
+  ['PIM_Files',[]],
+  ['PIM_Revisions',[]],
+  ['PIM_Selections',[]],
+  ['PIM_Deletions',[]],
+  ['PIM_ClosedJobs',[]]
+ ]);
+ const cacheStore=new Map();
+ const reads={},textFinderCalls={},fileNameLookups={count:0};
+ let rootReads=0,fileSeq=0,driveCreates=0;
+ const folderMap=new Map();
+ const makeFolder=(id)=>{
+  const subs=new Map(),files=new Map();
+  const folder={
+   getId:()=>id,isTrashed:()=>false,
+   getFoldersByName:n=>{const f=subs.get(n);return {hasNext:()=>!!f,next:()=>f};},
+   createFolder:n=>{const f=makeFolder('dir-'+(++fileSeq));subs.set(n,f);return f;},
+   getFilesByName:n=>{fileNameLookups.count++;const f=files.get(n);return {hasNext:()=>!!f,next:()=>f};},
+   createFile:blob=>{
+    driveCreates++;
+    const fid='file-'+(++fileSeq);
+    const f={getId:()=>fid,isTrashed:()=>false,setTrashed:()=>{}};
+    files.set(blob.name,f);
+    return f;
+   }
+  };
+  folderMap.set(id,folder);
+  return folder;
+ };
+ makeFolder('root');
+
+ const makeTextFinderSheet=(name)=>({
+  getLastRow:()=>1+(tables.get(name)||[]).length,
+  getLastColumn:()=>name==='PIM_Products'?12:7,
+  getRange:(r,c,n,m)=>({
+   createTextFinder:(needle)=>({
+    matchEntireCell(){return this;},
+    matchCase(){return this;},
+    useRegularExpression(){return this;},
+    findNext(){
+     textFinderCalls[name]=(textFinderCalls[name]||0)+1;
+     const idx=(tables.get(name)||[]).findIndex(row=>row[0]===needle);
+     return idx<0?null:{getRow:()=>idx+2};
+    }
+   }),
+   getDisplayValues:()=>{
+    const rows=tables.get(name)||[];
+    return Array.from({length:n},(_,i)=>Array.from({length:m},(_,j)=>String(rows[r-2+i]?.[c-1+j]??'')));
+   },
+   setValues:()=>{}
+  })
+ });
+
+ const ss={
+  getId:()=>'fast-sheet-123456',getName:()=>'FastTest',
+  getSheetByName:name=>name==='PIM_Files'||name==='PIM_Products'?makeTextFinderSheet(name):name==='Data'?null:{getLastRow:()=>1,getLastColumn:()=>5,getRange:()=>({getDisplayValues:()=>[[]],setValues:()=>{}})}
+ };
+ const ctx=vm.createContext({
+  console,Date,Set,Map,Math,Array,Object,JSON,String,Number,Boolean,
+  CacheService:{getScriptCache:()=>({
+   get:k=>cacheStore.get(k)||null,
+   getAll:keys=>Object.fromEntries(keys.filter(k=>cacheStore.has(k)).map(k=>[k,cacheStore.get(k)])),
+   put:(k,v)=>cacheStore.set(k,v),
+   removeAll:keys=>keys.forEach(k=>cacheStore.delete(k))
+  })},
+  PropertiesService:{
+   getScriptProperties:()=>({getProperty:()=>'fast-sheet-123456'}),
+   getUserProperties:()=>({getProperty:()=>{rootReads++;return 'root';},setProperty:()=>{}})
+  },
+  LockService:{getScriptLock:()=>({tryLock:()=>true,releaseLock:()=>{}})},
+  Utilities:{
+   base64Decode:()=>[0xff,0xd8,0xff,0xe0,1,2,3],
+   newBlob:(bytes,mime,name)=>({bytes,mime,name}),
+   computeDigest:(_,s)=>Array.from(s).map(c=>c.charCodeAt(0)%128),
+   base64EncodeWebSafe:a=>Buffer.from(a).toString('base64url'),
+   DigestAlgorithm:{MD5:'MD5'}
+  },
+  DriveApp:{getFolderById:id=>folderMap.get(id),getFileById:()=>({isTrashed:()=>false,setTrashed:()=>{}})},
+  SpreadsheetApp:{openById:()=>ss,flush(){}}
+ });
+ vm.runInContext(backendCode,ctx);
+ ctx.schema_=()=>{};
+ ctx.writeData_=()=>{};
+ ctx.table_=(_,name)=>{reads[name]=(reads[name]||0)+1;return tables.get(name)||[];};
+ ctx.append_=(_,name,rows)=>{tables.set(name,[...(tables.get(name)||[]),...rows.map(r=>r.map(String))]);};
+ ctx.removeRows_=(_,name,pred)=>{tables.set(name,(tables.get(name)||[]).filter(r=>!pred(r)));};
+
+ const up=(key,angle)=>ctx.pimCall({sheetId:'fast-sheet-123456',action:'upload',payload:{key,kind:'photo',productId:'p1',angle,mime:'image/jpeg',name:key+'.jpg',base64:'/9j/4AAQ'}});
+
+ // Upload 4 angles of the same product.
+ const idTop=up('photo-top-1','top');
+ up('photo-under-1','under');
+ up('photo-left-1','left');
+ up('photo-right-1','right');
+
+ // Zero full-table scans of PIM_Products or PIM_Files; TextFinder used for PIM_Products once and PIM_Files per new key.
+ assert.equal(reads.PIM_Products||0,0);
+ assert.equal(reads.PIM_Files||0,0);
+ assert.equal(textFinderCalls.PIM_Products,1);
+ assert.equal(reads.PIM_Deletions,1);
+ assert.equal(reads.PIM_ClosedJobs,1);
+ // root_() only consulted once across all 4 angles; getFilesByName skipped on freshly created angle folders.
+ assert.equal(rootReads,1);
+ assert.equal(fileNameLookups.count,0);
+
+ // 2nd photo in existing 'top' angle hits leaf folder cache directly (no root lookup) and checks getFilesByName.
+ up('photo-top-2','top');
+ assert.equal(rootReads,1);
+ assert.equal(fileNameLookups.count,1);
+
+ // Retrying an already uploaded key returns immediately from CacheService without touching Drive or TextFinder.
+ const createsBeforeRetry=driveCreates,tfBeforeRetry=textFinderCalls.PIM_Files;
+ assert.equal(up('photo-top-1','top'),idTop);
+ assert.equal(driveCreates,createsBeforeRetry);
+ assert.equal(textFinderCalls.PIM_Files,tfBeforeRetry);
+
+ // Reusing a key for a different angle is still rejected even from cache.
+ assert.throws(()=>up('photo-top-1','left'),/รหัสไฟล์ซ้ำ/);
+
+ // Closing the job immediately invalidates PIM_ClosedJobs cache and blocks the next upload.
+ ctx.pimCall({sheetId:'fast-sheet-123456',action:'setJobClosed',payload:{productId:'p1',importId:'b1',slotKey:ctx.stockSlotKey_('VP','A','Good'),closed:true}});
+ assert.throws(()=>up('photo-after-close','top'),/ปิดแล้ว/);
+
+ // Reopening restores upload permission immediately.
+ ctx.pimCall({sheetId:'fast-sheet-123456',action:'setJobClosed',payload:{productId:'p1',importId:'b1',slotKey:ctx.stockSlotKey_('VP','A','Good'),closed:false}});
+ assert.ok(up('photo-after-reopen','top'));
+
+ // Starting import deletion immediately invalidates PIM_Deletions cache and blocks uploads for that batch.
+ const partialDel=ctx.pimCall({sheetId:'fast-sheet-123456',action:'deleteImport',payload:{batchId:'b1',confirmName:'req.xlsx',fileLimit:1}});
+ assert.equal(partialDel.deleted,false);
+ assert.throws(()=>up('photo-after-del','top'),/ถูกลบแล้ว/);
 });

@@ -143,6 +143,8 @@ dialog.studio-editor-modal{width:min(760px,calc(100vw - 24px));max-width:none;ma
 .studio-toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;min-height:36px}
 .studio-toggle[hidden]{display:none!important}
 .studio-toggle input{width:18px;height:18px;min-height:18px;margin:0;accent-color:var(--accent)}
+.studio-hd-btn{margin-left:auto;min-height:34px!important;padding:5px 10px!important;font-size:12px!important;color:var(--accent)!important;border:1px solid var(--line)!important}
+.studio-hd-btn[hidden]{display:none!important}
 .studio-batch-choices{display:grid;gap:10px;margin-top:12px}
 .studio-batch-btn{display:grid;justify-items:start;text-align:left;gap:3px;padding:13px 16px;border-radius:14px}
 .studio-batch-btn small{font-size:12px;font-weight:400;opacity:.82}

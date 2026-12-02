@@ -11,6 +11,11 @@ function formatBytes(n){
  return n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
 }
 
+function formatDuration(ms){
+ if(!Number.isFinite(ms)||ms<=0)return '';
+ return ms<1000?ms+' ms':(ms/1000).toFixed(1)+' วิ';
+}
+
 const MODE_OPTIONS=[
  ['studio-white','ฉากขาวสตูดิโอ (AI)'],
  ['transparent','ตัดพื้นหลังโปร่งใส (PNG)'],
@@ -37,13 +42,13 @@ export function openStudioEditor({
  let autoCenter=prefs.autoCenter;
  let shadow=prefs.shadow;
  let studioLight=prefs.studioLight;
- const model=prefs.model;
+ let activeModel=prefs.model;
 
  let closed=false;
  let renderSeq=0;
  let compareOriginal=false;
- let cutoutPromise=null;
- let cachedCutout=null;
+ const cutoutPromises=new Map();
+ const cachedCutouts=new Map();
  let currentResult=null;
 
  const originalUrl=URL.createObjectURL(file);
@@ -71,6 +76,7 @@ export function openStudioEditor({
     '<label class="studio-toggle" id="studio-center-wrap"><input type="checkbox" id="studio-center" '+(autoCenter?'checked':'')+'><span>จัดกึ่งกลางอัตโนมัติ</span></label>'+
     '<label class="studio-toggle" id="studio-shadow-wrap"><input type="checkbox" id="studio-shadow" '+(shadow?'checked':'')+'><span>เงาพื้นสตูดิโอ</span></label>'+
     '<label class="studio-toggle" id="studio-light-wrap"><input type="checkbox" id="studio-light" '+(studioLight?'checked':'')+'><span>ปรับแสงสว่างสตูดิโอ</span></label>'+
+    '<button type="button" class="small ghost studio-hd-btn" id="studio-hd-toggle"></button>'+
    '</div>'+
   '</div>'+
   '<div class="modal-footer">'+
@@ -96,6 +102,7 @@ export function openStudioEditor({
  const optionsRow=q('#studio-options');
  const centerWrap=q('#studio-center-wrap');
  const shadowWrap=q('#studio-shadow-wrap');
+ const hdToggleBtn=q('#studio-hd-toggle');
  const centerCheck=q('#studio-center');
  const shadowCheck=q('#studio-shadow');
  const lightCheck=q('#studio-light');
@@ -139,9 +146,12 @@ export function openStudioEditor({
   const isOriginal=activeOutput==='original';
   const isFastWhite=activeOutput==='fast-white';
   const isTransparent=activeOutput==='transparent';
+  const isAiMode=activeOutput==='studio-white'||isTransparent;
   optionsRow.hidden=isOriginal;
   centerWrap.hidden=isOriginal||isFastWhite;
   shadowWrap.hidden=activeOutput!=='studio-white';
+  hdToggleBtn.hidden=!isAiMode;
+  hdToggleBtn.textContent=activeModel==='u2netp'?'ตัดขอบละเอียดขึ้น (ISNet)':'กลับใช้โหมดเร็ว (u2netp)';
   stage.classList.toggle('checkerboard',isTransparent&&!compareOriginal);
   compareBtn.hidden=isOriginal||!previewUrl;
   compareBtn.textContent=compareOriginal?'ดูภาพที่แต่ง':'ดูต้นฉบับ';
@@ -158,25 +168,26 @@ export function openStudioEditor({
   previewImg.src=compareOriginal?originalUrl:previewUrl;
  }
 
- function ensureAICutout(){
-  if(cachedCutout)return Promise.resolve(cachedCutout);
-  if(!cutoutPromise){
-   cutoutPromise=extractAICutout(file,{
-    model,
+ function ensureAICutout(modelName){
+  if(cachedCutouts.has(modelName))return Promise.resolve(cachedCutouts.get(modelName));
+  if(!cutoutPromises.has(modelName)){
+   const p=extractAICutout(file,{
+    model:modelName,
     onProgress:({label,percent})=>{
-     if(!closed&&(activeOutput==='studio-white'||activeOutput==='transparent')){
+     if(!closed&&activeModel===modelName&&(activeOutput==='studio-white'||activeOutput==='transparent')){
       setProgress(label,percent);
      }
     }
    }).then(res=>{
-    cachedCutout=res.cutoutBlob;
-    return cachedCutout;
+    cachedCutouts.set(modelName,res);
+    return res;
    }).catch(err=>{
-    cutoutPromise=null;
+    cutoutPromises.delete(modelName);
     throw err;
    });
+   cutoutPromises.set(modelName,p);
   }
-  return cutoutPromise;
+  return cutoutPromises.get(modelName);
  }
 
  async function updatePreview(){
@@ -198,23 +209,28 @@ export function openStudioEditor({
    return;
   }
 
+  const started=Date.now();
   try{
-   let res;
+   let res,engineTag='';
    if(activeOutput==='fast-white'){
     setProgress('กำลังปรับฉากขาวเร็ว…',45);
     res=await processFastWhiteBackdrop(file,{studioLight});
+    engineTag='ออฟไลน์';
    }else{
-    if(!cachedCutout)setProgress('กำลังเริ่มตัดพื้นหลังด้วย AI…',8);
-    const cutoutBlob=await ensureAICutout();
+    const modelToUse=activeModel;
+    const hadCache=cachedCutouts.has(modelToUse);
+    if(!hadCache)setProgress(modelToUse==='u2netp'?'กำลังตัดพื้นหลังด้วย AI เร็วพิเศษ…':'กำลังตัดพื้นหลังละเอียดสูง (ISNet)…',8);
+    const extracted=await ensureAICutout(modelToUse);
     if(closed||ticket!==renderSeq)return;
-    setProgress('กำลังจัดฉากขาวสตูดิโอ…',95);
-    res=await composeStudioOutput(cutoutBlob,{
+    res=await composeStudioOutput(extracted.cutoutData||extracted.cutoutBlob,{
      output:activeOutput,
      autoCenter,
      shadow,
      studioLight,
      baseName:file?.name||'photo.jpg'
     });
+    const gpuTag=extracted.provider==='webgpu'||extracted.provider==='gpu'?' GPU':'';
+    engineTag=(modelToUse==='u2netp'?'AI เร็ว':'ISNet')+gpuTag;
    }
    if(closed||ticket!==renderSeq)return;
    hideProgress();
@@ -222,7 +238,8 @@ export function openStudioEditor({
    setPreviewUrl(res.blob);
    syncControls();
    const formatLabel=res.output==='transparent'?'PNG โปร่งใส':'JPEG ฉากขาว';
-   metaEl.textContent=formatLabel+' · '+res.width+'×'+res.height+' px · '+formatBytes(res.size);
+   const elapsed=formatDuration(Date.now()-started);
+   metaEl.textContent=formatLabel+' · '+res.width+'×'+res.height+' px · '+formatBytes(res.size)+(elapsed?' · '+elapsed:'')+(engineTag?' ('+engineTag+')':'');
    applyBtn.disabled=false;
   }catch(err){
    if(closed||ticket!==renderSeq)return;
@@ -245,6 +262,10 @@ export function openStudioEditor({
  centerCheck.onchange=()=>{autoCenter=centerCheck.checked;persistPrefs();updatePreview();};
  shadowCheck.onchange=()=>{shadow=shadowCheck.checked;persistPrefs();updatePreview();};
  lightCheck.onchange=()=>{studioLight=lightCheck.checked;persistPrefs();updatePreview();};
+ hdToggleBtn.onclick=()=>{
+  activeModel=activeModel==='u2netp'?'isnet_quint8':'u2netp';
+  updatePreview();
+ };
 
  compareBtn.onclick=()=>{
   if(!previewUrl)return;

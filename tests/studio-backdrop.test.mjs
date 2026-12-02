@@ -3,14 +3,20 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {
  STUDIO_DEFAULTS,
+ STUDIO_MODEL_VERSION,
  normalizeStudioSettings,
  studioFilename,
  measureAlphaBounds,
  computeStudioLayout,
  applyStudioLighting,
  cleanLightBackdropPixels,
+ prepareU2NetTensor,
+ extractU2NetMask,
+ guidedFilterAlpha,
+ applyAlphaMaskToRgba,
  formatStudioProgress,
- extractAICutout,
+ fetchU2NetModelBytes,
+ getU2NetSession,
  composeStudioOutput,
  processStudioPhoto
 } from '../studio-backdrop.mjs';
@@ -24,11 +30,21 @@ function makeCanvasDoc(initialRgba,width,height){
    const ops=[];
    const ctx={
     fillStyle:'',
+    imageSmoothingEnabled:true,
+    imageSmoothingQuality:'high',
     fillRect:(x,y,w,h)=>ops.push(['fillRect',ctx.fillStyle,x,y,w,h]),
     clearRect:(x,y,w,h)=>ops.push(['clearRect',x,y,w,h]),
     drawImage:(_,sx,sy,sw,sh,dx,dy,dw,dh)=>ops.push(['drawImage',sx,sy,sw,sh,dx,dy,dw,dh]),
-    getImageData:()=>({data:rgba,width:canvas.width,height:canvas.height}),
-    putImageData:img=>{rgba=new Uint8ClampedArray(img.data);},
+    getImageData:(_,__,gw,gh)=>{
+     const need=(gw||canvas.width)*(gh||canvas.height)*4;
+     if(rgba.length<need){
+      const next=new Uint8ClampedArray(need);
+      next.set(rgba);
+      rgba=next;
+     }
+     return {data:rgba,width:gw||canvas.width,height:gh||canvas.height};
+    },
+    putImageData:img=>{rgba=new Uint8ClampedArray(img.data);ops.push(['putImageData',img.width,img.height]);},
     save:()=>ops.push(['save']),
     restore:()=>ops.push(['restore']),
     translate:(x,y)=>ops.push(['translate',x,y]),
@@ -54,11 +70,19 @@ function makeCanvasDoc(initialRgba,width,height){
  };
 }
 
-test('normalizeStudioSettings applies defaults and sanitizes invalid entries',()=>{
+test('normalizeStudioSettings defaults to fast u2netp, migrates v1 isnet_quint8, and keeps explicit v2 choices',()=>{
  assert.deepEqual(normalizeStudioSettings(),STUDIO_DEFAULTS);
+ assert.equal(STUDIO_DEFAULTS.model,'u2netp');
+
+ // Legacy v1 settings (no modelVersion) migrate from slow CPU isnet_quint8 -> u2netp.
+ const migrated=normalizeStudioSettings({mode:'ask',output:'studio-white',model:'isnet_quint8'});
+ assert.equal(migrated.model,'u2netp');
+ assert.equal(migrated.modelVersion,STUDIO_MODEL_VERSION);
+
+ // Explicit v2 choice of isnet_quint8 or isnet_fp16 is preserved.
  assert.deepEqual(
-  normalizeStudioSettings({mode:'bogus',output:'transparent',model:'isnet_fp16',autoCenter:0,shadow:false,studioLight:1}),
-  {mode:'ask',output:'transparent',model:'isnet_fp16',autoCenter:false,shadow:false,studioLight:true}
+  normalizeStudioSettings({mode:'bogus',output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:0,shadow:false,studioLight:1}),
+  {mode:'ask',output:'transparent',model:'isnet_quint8',modelVersion:2,autoCenter:false,shadow:false,studioLight:true}
  );
 });
 
@@ -134,14 +158,100 @@ test('cleanLightBackdropPixels whitens border-connected light background without
   }
  }
  cleanLightBackdropPixels(data,w,h,{tolerance:30,feather:20});
- // Corner background becomes pure white
  assert.deepEqual(Array.from(data.slice(0,4)),[255,255,255,255]);
- // Center product pixel stays dark
  const center=(4*w+4)*4;
  assert.deepEqual(Array.from(data.slice(center,center+3)),[35,35,35]);
 });
 
-test('composeStudioOutput renders white studio JPEG with shadow, transparent PNG without white fill, and rejects empty masks',async()=>{
+test('prepareU2NetTensor normalizes RGB into NCHW float32 tensor and extractU2NetMask cleans haze',()=>{
+ const rgba=new Uint8ClampedArray([
+  255,0,0,255,
+  0,255,0,255,
+  0,0,255,255,
+  0,0,0,255
+ ]);
+ const tensor=prepareU2NetTensor(rgba,2);
+ assert.equal(tensor.length,12);
+ assert.ok(Math.abs(tensor[0]-(1-0.485)/0.229)<1e-4);
+ assert.ok(Math.abs(tensor[5]-(1-0.456)/0.224)<1e-4);
+ assert.ok(Math.abs(tensor[10]-(1-0.406)/0.225)<1e-4);
+
+ const mask=extractU2NetMask(new Float32Array([0.0,0.05,0.5,0.95,1.0]),5);
+ assert.deepEqual(Array.from(mask),[0,0,128,255,255]);
+
+ const flat=extractU2NetMask(new Float32Array([0.5,0.5,0.5,0.5]),4);
+ assert.deepEqual(Array.from(flat),[0,0,0,0]);
+});
+
+test('guidedFilterAlpha sharpens soft mask along high-contrast product edge and applyAlphaMaskToRgba writes alpha only',()=>{
+ const w=16,h=16;
+ const rgba=new Uint8ClampedArray(w*h*4);
+ const coarse=new Uint8ClampedArray(w*h);
+ for(let y=0;y<h;y++){
+  for(let x=0;x<w;x++){
+   const idx=y*w+x,o=idx*4;
+   const isObj=x>=8;
+   const c=isObj?30:235;
+   rgba[o]=c;rgba[o+1]=c;rgba[o+2]=c;rgba[o+3]=255;
+   coarse[idx]=x<6?0:x>9?255:128;
+  }
+ }
+ const refined=guidedFilterAlpha(rgba,w,h,coarse,{radius:3,eps:0.001});
+ assert.equal(refined[8*w+2],0);
+ assert.equal(refined[8*w+13],255);
+ // Boundary pixel on background side (x=7) drops below object side (x=8)
+ assert.ok(refined[8*w+7]<refined[8*w+8]);
+
+ applyAlphaMaskToRgba(rgba,refined);
+ assert.equal(rgba[(8*w+2)*4],235);
+ assert.equal(rgba[(8*w+2)*4+3],0);
+ assert.equal(rgba[(8*w+13)*4+3],255);
+});
+
+test('fetchU2NetModelBytes caches in CacheStorage and getU2NetSession falls back from WebGPU to WASM',async()=>{
+ const store=new Map();
+ const cachesObj={
+  open:async()=>({
+   match:async k=>store.get(k)||null,
+   put:async(k,v)=>store.set(k,v)
+  })
+ };
+ let fetchCalls=0;
+ const fetchFn=async()=>{
+  fetchCalls++;
+  return {
+   ok:true,
+   headers:{get:()=>'4'},
+   arrayBuffer:async()=>new Uint8Array([1,2,3,4]).buffer
+  };
+ };
+ const first=await fetchU2NetModelBytes({fetchFn,cachesObj,urls:['https://example.test/u2netp.onnx']});
+ assert.deepEqual(Array.from(first),[1,2,3,4]);
+ assert.equal(fetchCalls,1);
+
+ const second=await fetchU2NetModelBytes({fetchFn,cachesObj,urls:['https://example.test/u2netp.onnx']});
+ assert.deepEqual(Array.from(second),[1,2,3,4]);
+ assert.equal(fetchCalls,1);
+
+ const attempts=[];
+ const res=await getU2NetSession({
+  detectWebGPUFn:async()=>true,
+  fetchModelFn:async()=>new Uint8Array([9]),
+  loadOrtFn:async()=>({
+   InferenceSession:{
+    create:async(_,opts)=>{
+     attempts.push(opts.executionProviders);
+     if(opts.executionProviders.includes('webgpu'))throw Error('gpu shader unsupported');
+     return {inputNames:['input.1'],outputNames:['1959']};
+    }
+   }
+  })
+ });
+ assert.deepEqual(attempts,[['webgpu','wasm'],['wasm']]);
+ assert.equal(res.provider,'wasm');
+});
+
+test('composeStudioOutput supports both in-memory cutoutData (immutable) and Blob cutout',async()=>{
  const w=20,h=20;
  const fg=new Uint8ClampedArray(w*h*4);
  for(let y=4;y<16;y++){
@@ -150,6 +260,21 @@ test('composeStudioOutput renders white studio JPEG with shadow, transparent PNG
    fg[i]=80;fg[i+1]=90;fg[i+2]=100;fg[i+3]=255;
   }
  }
+ // In-memory cutoutData never calls createImageBitmap and does not mutate caller pixels.
+ const docMem=makeCanvasDoc(null,w,h);
+ const memRes=await composeStudioOutput({data:fg,width:w,height:h},{
+  output:'studio-white',
+  shadow:true,
+  studioLight:true,
+  baseName:'FAST.jpg',
+  createImageBitmapFn:async()=>{throw Error('should not decode');},
+  documentObj:docMem
+ });
+ assert.equal(memRes.name,'FAST-studio.jpg');
+ assert.equal(memRes.blob.type,'image/jpeg');
+ assert.equal(fg[(5*w+5)*4],80);
+
+ // Blob path remains backwards-compatible.
  let closed=0;
  const doc1=makeCanvasDoc(fg,w,h);
  const whiteRes=await composeStudioOutput({size:100},{
@@ -189,8 +314,69 @@ test('composeStudioOutput renders white studio JPEG with shadow, transparent PNG
  );
 });
 
-test('extractAICutout downscales oversized photos before AI and reports Thai progress',async()=>{
+test('processStudioPhoto runs fast u2netp session pipeline and supports ISNet fallback',async()=>{
+ // Fast u2netp pipeline test with mocked ONNX session
  const w=20,h=20;
+ const srcRgba=new Uint8ClampedArray(w*h*4);
+ for(let y=0;y<h;y++){
+  for(let x=0;x<w;x++){
+   const i=(y*w+x)*4;
+   const fg=x>=4&&x<16&&y>=4&&y<16;
+   const c=fg?40:230;
+   srcRgba[i]=c;srcRgba[i+1]=c;srcRgba[i+2]=c;srcRgba[i+3]=255;
+  }
+ }
+ let disposed=0;
+ const maskPred=new Float32Array(320*320);
+ for(let y=64;y<256;y++)for(let x=64;x<256;x++)maskPred[y*320+x]=1.0;
+
+ // Custom doc returning foreground mask on upscale canvas
+ const baseDoc=makeCanvasDoc(srcRgba,w,h);
+ let canvasIdx=0;
+ const smartDoc={
+  createElement:()=>{
+   const idx=canvasIdx++;
+   const c=baseDoc.createElement();
+   if(idx===3){
+    // large mask canvas: return solid center alpha matching srcRgba
+    const origGet=c.getContext;
+    c.getContext=()=>{
+     const ctx=origGet();
+     ctx.getImageData=()=>{
+      const maskRgba=new Uint8ClampedArray(w*h*4);
+      for(let y=4;y<16;y++)for(let x=4;x<16;x++){
+       const i=(y*w+x)*4;
+       maskRgba[i]=255;maskRgba[i+1]=255;maskRgba[i+2]=255;maskRgba[i+3]=255;
+      }
+      return {data:maskRgba,width:w,height:h};
+     };
+     return ctx;
+    };
+   }
+   return c;
+  }
+ };
+
+ const fastRes=await processStudioPhoto({name:'PRODUCT.JPG',size:500000},{
+  model:'u2netp',
+  output:'studio-white',
+  getU2NetSessionFn:async()=>({
+   provider:'webgpu',
+   ort:{Tensor:class{constructor(t,d,s){this.type=t;this.data=d;this.dims=s;}dispose(){disposed++;}}},
+   session:{
+    inputNames:['input.1'],
+    outputNames:['1959'],
+    run:async()=>({'1959':{data:maskPred,dispose(){disposed++;}}})
+   }
+  }),
+  createImageBitmapFn:async()=>({width:w,height:h,close(){}}),
+  documentObj:smartDoc
+ });
+ assert.equal(fastRes.name,'PRODUCT-studio.jpg');
+ assert.equal(fastRes.blob.type,'image/jpeg');
+ assert.equal(disposed,2);
+
+ // ISNet injected remover path
  const fg=new Uint8ClampedArray(w*h*4);
  for(let y=2;y<18;y++)for(let x=2;x<18;x++)fg[(y*w+x)*4+3]=255;
  const progressEvents=[];
@@ -199,6 +385,7 @@ test('extractAICutout downscales oversized photos before AI and reports Thai pro
  const res=await processStudioPhoto({name:'CAMERA.JPG',size:5000000},{
   output:'studio-white',
   model:'isnet_quint8',
+  modelVersion:2,
   maxEdge:1600,
   onProgress:p=>progressEvents.push(p),
   removeBackgroundFn:async(blob,cfg)=>{
@@ -221,7 +408,7 @@ test('store.mjs exports replacePhoto and app.mjs preserves test boundaries',asyn
  const storeCode=await readFile(new URL('../store.mjs',import.meta.url),'utf8');
  assert.match(storeCode,/export async function replacePhoto\(/);
  const appCode=await readFile(new URL('../app.mjs',import.meta.url),'utf8');
- assert.ok(appCode.includes("import {normalizeStudioSettings,processStudioPhoto,preloadStudioModel} from './studio-backdrop.mjs"));
+ assert.ok(appCode.includes("import {normalizeStudioSettings,processStudioPhoto,preloadStudioModel,warmupStudioModel} from './studio-backdrop.mjs"));
  assert.ok(appCode.indexOf('function currentPhotographer(')<appCode.indexOf('async function addPhotos('));
  assert.ok(appCode.indexOf('function openCamera(angle){')<appCode.indexOf('const fieldList='));
 });
